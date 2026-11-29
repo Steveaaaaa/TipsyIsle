@@ -48,6 +48,10 @@ export function validateManifestRelationships(manifest) {
     if (manifest.generation && !manifest.permissions.includes('generation.contribute')) throw new Error('补充提示词需要 generation.contribute 权限');
     const need = (condition, permission) => { if (condition && !manifest.permissions.includes(permission)) throw new Error(`声明此能力需要 ${permission} 权限`); };
     need(manifest.pipeline?.length, 'generation.pipeline');
+    need(manifest.indexes?.length, 'index.manage');
+    need(manifest.databases?.length || manifest.permissions.includes('tdb.write'), 'tdb.read');
+    need(manifest.permissions.includes('tdb.nativeHook'), 'tdb.write');
+    distinct((manifest.databases ?? []).map(db => db.name), 'TriviumDB 数据库');
     need(manifest.commands?.some(command => command.surface && command.surface !== 'dialog'), 'ui.surface');
     need(manifest.tools?.length, 'generation.tools'); need(manifest.provides?.length, 'services.provide');
     need(manifest.consumes?.length, 'services.call'); need(manifest.origins?.length, 'network.request');
