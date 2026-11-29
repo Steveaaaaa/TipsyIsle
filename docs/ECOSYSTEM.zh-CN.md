@@ -54,6 +54,23 @@ node packages/plugin-sdk/cli.mjs --help
 
 这里列举的创作方向是接口可以支持的用途，并不代表已经存在对应的成品插件。
 
+### Windows 嵌入式全文索引
+
+Windows 插件可以通过 `api.tdb` 使用嵌入式数据库，包括原生 TQL、图、向量、文档、事务和快照。接口约定和可安装示例见[TriviumDB 接入说明](TRIVIUMDB.md)。
+
+原生插件可在清单中为指定集合选择 TriviumDB 的 BM25 全文检索。该后端随 Windows 客户端运行，直接读写应用数据目录下的本机数据库。声明示例见[剧情记忆插件](../examples/plugins/trivium-memory/manifest.json)。
+
+```json
+{
+  "permissions": ["index.manage"],
+  "indexes": [{ "collection": "memory", "backend": "triviumdb-bm25" }]
+}
+```
+
+启用前检查 `(await api.host.capabilities()).features.includes('index.triviumdb-bm25')`。使用 `index.put/remove/search` 访问集合，`beforeScan` 和 `afterScan` 可以执行只读文本查询。声明的集合在缺少后端时返回 `UNAVAILABLE`，传入向量时返回 `INVALID_ARGUMENT`。省略声明的集合沿用默认索引。变更已有集合的后端后，插件应从源数据重新建立该集合。
+
+每个插件 ID 和发布者签名身份合计最多存放 5,000 条原生全文文档。索引保存在设备上。示例在收到存档变更通知时重建当前路线最近 128 条已结算消息的工作集，以摘要或前 2,400 个字符建立索引。生成前重新核对命中消息的会话、候选版本和可见性，最多注入三段回忆。
+
 ## 为长剧情与多分支设计
 
 AIRP 的状态会随故事改变。插件应明确自己正在处理哪段会话、哪条路线、哪一版回复；宿主提供 `StoryRef`、`MessageRef`、`RouteAddress` 与版本信息，帮助作者表达这些边界。
