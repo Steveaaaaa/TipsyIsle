@@ -29,6 +29,7 @@
     "allow-tipsy-gallery-remove",
     "allow-tipsy-extension-files",
     "allow-tipsy-lan-control",
+    "allow-tipsy-local-network-permission",
     "allow-tipsy-update-check",
     "allow-tipsy-update-download",
     "allow-tipsy-update-install"

@@ -42,6 +42,8 @@ const prepare = `((bridge) => {
         if (!definition || typeof definition !== 'object') throw new Error('插件入口必须默认导出插件定义');
         const callable = (value, name) => { if (typeof value !== 'function') throw new Error('缺少插件入口：' + name); return value; };
         if (mode === 'verify') {
+            if (input.attachment) { callable(definition.prepare,'prepare'); callable(definition.compile,'compile'); return 'null'; }
+            for (const hook of ['personaImage','indexReferences']) if (input[hook]) callable(definition[hook], hook);
             for (const id of input.commands) callable(definition.commands?.[id], id);
             if (input.events.includes('story.replySaved')) callable(definition.onReplySaved, 'onReplySaved');
             if (input.events.includes('story.replyCheckpoint')) callable(definition.onReplyCheckpoint, 'onReplyCheckpoint');
@@ -53,22 +55,25 @@ const prepare = `((bridge) => {
             for (const service of input.services) for (const method of service.methods) callable(definition.services?.[service.id]?.[method], service.id + '.' + method);
             return 'null';
         }
-        const { context, settings, hostApi } = parse(apiText), modern = hostApi !== '1.0.0';
+        if (mode === 'personaImage' || mode === 'indexReferences') return serialize(await callable(definition[mode], mode)(input));
+        if (mode === 'prepareAttachment' || mode === 'compileAttachment') return serialize(await definition[mode === 'prepareAttachment' ? 'prepare' : 'compile'](input));
+        const { context, settings, hostApi, checkImageReference, referenceIndex } = parse(apiText), modern = hostApi !== '1.0.0';
         const director = hostApi === '1.2.0';
         const writes = ['command', 'replySaved', 'storyChanged', 'service', 'job', 'mediaAction', 'checkpoint'].includes(mode);
         const api = immutable({ hostApi, context: modern ? context : { story: context.story, target: context.target }, settings,
             story: { ...ns('story', ['getMessage']), readMessages: (options = {}) => call('story.readMessages', options),
-                ...(director && ns('story', ['participants','visualSources'])),
+                ...(director && ns('story', ['participants','visualSources','inlinePlan','replyAttachment'])),
+                ...(referenceIndex && ns('story',['referenceIndex'])),
                 ...(modern && { ...ns('story', ['listRoutes', 'tree', 'version', 'readPage', 'readText', 'search', 'state', ...(writes ? ['preview', 'commit', 'undo'] : []),
                         ...(mode === 'command' ? ['open'] : [])], ['open']), listChats: (options = {}) => call('story.listChats', options),
                     changes: (options = {}) => call('story.changes', options) }) },
-            storage: { ...ns('storage', ['read', ...(modern ? ['readAt', ...(writes ? ['patchAt'] : [])] : [])]), ...(writes && {
+            storage: { ...ns('storage', ['read', ...(modern ? ['readAt', ...(writes ? ['patchAt', 'patchDevice'] : [])] : [])]), ...(writes && {
                 patch: (scope, patch) => call('storage.patch', { scope, patch }).then(() => undefined) }) },
             ...(modern && { assets: ns('assets', ['list', 'get', 'entries', 'entry', ...(writes ? ['preview', 'commit', 'undo'] : [])]),
                 host: ns('host', ['capabilities']), index: ns('index', writes ? ['search', 'put', 'remove'] : ['search'], ['put', 'remove']) }),
-            ...(modern && writes && { models: ns('models', ['connections', 'start']), tasks: ns('tasks', ['read', 'cancel', 'embeddings', ...(director ? ['await'] : [])], ['cancel']), network: ns('network', ['request', 'download']),
+            ...(modern && writes && { models: ns('models', ['connections', 'start', ...(checkImageReference ? ['checkImageReference'] : [])]), tasks: ns('tasks', ['read', 'cancel', 'embeddings', ...(director ? ['await'] : [])], ['cancel']), network: ns('network', ['request', 'download']),
                 ...(director && { jobs: ns('jobs', ['schedule', 'awaitReply']),replyMedia:ns('replyMedia',['developing'],['developing']) }),
-                media: { ...ns('media', ['put', 'remove', 'read', ...(director ? ['stats','reclaim'] : [])], ['remove']), list: (options = {}) => call('media.list', options) },
+                media: { ...ns('media', ['put', 'remove', 'read', ...(director ? ['stats','reclaim','imagePrompt'] : [])], ['remove']), list: (options = {}) => call('media.list', options) },
                 ...(mode !== 'service' && { services: ns('services', ['list', 'call']) }) }),
             ...(mode === 'command' && { ui: { ...(director && ns('ui', ['export'], ['export'])), replaceDraft: text => call('ui.replaceDraft', text).then(() => undefined) } }),
             resources: { readText: path => call('resources.read', path) }, log: text => call('log', text).then(() => undefined),
@@ -118,7 +123,7 @@ async function run(job: VmJob) {
     };
     try {
         const bridge = own(vm.newFunction('tipsyRpc', (method, args) => {
-            if (job.mode === 'migrate' || job.mode === 'verify') throw new Error('此阶段不允许调用宿主');
+            if (['migrate','verify','personaImage','indexReferences','prepareAttachment','compileAttachment'].includes(job.mode)) throw new Error('此阶段不允许调用宿主');
             if (++requests > vmLimits.rpcCalls) throw new Error('插件操作超过接口调用次数限制');
             const data = { kind: 'rpc' as const, id: requests, method: text(method), args: text(args) };
             const deferred = vm.newPromise();

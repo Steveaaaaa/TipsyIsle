@@ -18,15 +18,21 @@
     "permissions": { "type": "array", "uniqueItems": true, "items": { "enum": ["story.read", "story.events", "storage.device", "storage.route", "storage.reply", "ui.panel", "composer.draft", "generation.contribute", "resources.read", "story.history", "story.variables", "story.edit", "story.navigate", "assets.read", "assets.write", "generation.pipeline", "generation.tools", "models.use", "network.request", "media.manage", "index.manage", "services.provide", "services.call", "ui.surface", "jobs.run", "ui.stage", "ui.export"] } },
     "entrypoints": {
       "type": "object", "additionalProperties": false, "required": ["main"],
-      "properties": { "main": { "$ref": "#/definitions/entry" }, "migrate": { "$ref": "#/definitions/entry" } }
+      "properties": { "main": { "$ref": "#/definitions/entry" }, "migrate": { "$ref": "#/definitions/entry" }, "attachment": { "$ref": "#/definitions/entry" } }
     },
     "resources": { "type": "array", "maxItems": 60, "uniqueItems": true, "items": { "$ref": "#/definitions/path" } },
+    "replyAttachment": {"type":"object","additionalProperties":false,"required":["tag","version","modeSetting","modeValue"],"properties":{"tag":{"type":"string","pattern":"^tipsy-[a-z][a-z0-9-]{0,39}$"},"version":{"type":"integer","minimum":1,"maximum":65535},"modeSetting":{"$ref":"#/definitions/id"},"modeValue":{"type":"string","minLength":1,"maxLength":80},"enabledSetting":{"$ref":"#/definitions/id"}}},
+    "personaImage": { "type": "object", "additionalProperties": false, "required": ["label"], "properties": { "label": { "$ref": "#/definitions/label" } } },
+    "referenceIndex": { "type": "object", "additionalProperties": false, "required": ["commands", "version"], "properties": {
+      "commands": { "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": { "$ref": "#/definitions/id" } }, "version": { "type": "integer", "minimum": 1, "maximum": 65535 }, "partitionSetting": { "$ref": "#/definitions/id" }
+    } },
     "commands": {
       "type": "array", "maxItems": 16,
       "items": {
         "type": "object", "additionalProperties": false, "required": ["id", "label", "location"],
         "properties": {
           "id": { "$ref": "#/definitions/id" }, "label": { "$ref": "#/definitions/label" }, "location": { "enum": ["composer", "message", "workspace"] },
+          "replyMediaLabel": { "type": "string", "minLength": 1, "maxLength": 24 },
           "role": { "enum": ["assistant", "user", "system"] }, "latestOnly": { "type": "boolean" },
           "surface": { "enum": ["dialog", "sidebar", "fullscreen"] }
         }

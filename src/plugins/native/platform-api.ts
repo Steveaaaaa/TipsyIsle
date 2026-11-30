@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { AssetRef, HostCapabilities, Json, Permission, ServiceInfo, ServiceInput, ServiceOutput } from '../../../packages/plugin-sdk/index.js';
-import { hostApi } from '../../../packages/plugin-sdk/package-format.mjs';
+import { hostApi, supportedHostApi } from '../../../packages/plugin-sdk/package-format.mjs';
 import { detectRuntimeFlavor } from '../../core/platform-bridge';
 import { satisfies } from 'semver';
 import { activePlugins, assertPluginActive, type InstalledPlugin } from './catalog';
@@ -22,7 +22,8 @@ const capabilities = async (plugin: InstalledPlugin): Promise<HostCapabilities> 
     return { api: hostApi, platform: runtime === 'tauri-native' ? /Android/i.test(navigator.userAgent) ? 'android' : 'desktop' : 'web',
         transport: runtime === 'local-gateway' ? 'gateway' : runtime === 'tauri-native' ? 'native' : 'browser', permissions: [...plugin.grants],
         features: ['story.routes', 'story.journal', 'story.transactions', 'assets.transactions', 'generation.stages', 'generation.tools.openai',
-            'models.chat.openai', 'models.embedding.openai', 'services.v1', 'ui.isolatedLayout','story.replyCheckpoint','jobs.background','tasks.await','ui.replyMedia.v2','ui.stage','ui.export', ...(hasIndex ? ['index.text', 'index.vector', 'media.blobs', 'models.image.openai','models.image.moss','models.image.gemini','models.image.novelai','models.image.comfy','models.image.webui','models.image.references','models.image.actors','models.image.workflowSlots', 'models.speech.openai'] : []),
+            'models.chat.openai', 'models.embedding.openai', 'services.v1', 'ui.isolatedLayout','story.replyCheckpoint','jobs.background','tasks.await','ui.replyMedia.v2','ui.imagePrompt','ui.stage','ui.export', ...(hasIndex ? ['index.text', 'index.vector', 'media.blobs', 'models.image.openai','models.image.moss','models.image.gemini','models.image.novelai','models.image.comfy','models.image.webui','models.image.references','models.image.actors','models.image.workflowSlots', 'models.speech.openai'] : []),
+            ...(supportedHostApi(plugin.manifest) === '1.2.0' ? ['ui.replyMedia.group.v1', ...(hasIndex ? ['media.imagePrompt.v1', 'models.image.checkReference.v1','ui.personaImage.v1','story.referenceIndex.v1','generation.replyAttachment.v1'] : [])] : []),
             ...(runtime === 'local-gateway' ? ['models.chat.providerAdapter'] : []), runtime === 'tauri-native' ? 'network.native' : 'network.cors'],
     };
 };
@@ -40,7 +41,6 @@ export async function callPlatform(method: string, args: unknown, access: CallAc
     const writes = ['command', 'replySaved', 'storyChanged', 'service', 'job', 'mediaAction'].includes(mode);
     const requireWrites = () => { if (!writes) throw new PluginApiError('PERMISSION_DENIED', '当前阶段只允许读取数据'); };
     if (method === 'host.capabilities') return capabilities(plugin);
-    if(method==='story.participants'){permit('story.read');permit('assets.read');return (await import('./media-ref')).participants();}
     if (method === 'story.changes') {
         permit('story.events');
         const { readStoryChanges } = await import('./events');
@@ -87,6 +87,20 @@ export async function callPlatform(method: string, args: unknown, access: CallAc
     if (group === 'models') {
         requireWrites(); permit('models.use');
         if (action === 'connections') return (await (await import('./connections')).connectionChoices()).filter(item => allowed.connections.includes(item.id));
+        if (action === 'checkImageReference') {
+            if (mode !== 'job') throw new PluginApiError('PERMISSION_DENIED', '检查参考图需要后台作业');
+            permit('jobs.run');
+            const ref = (await import('./image-protocol')).mediaRefSchema.parse(args);
+            permit(ref.source === 'media' ? 'media.manage' : 'assets.read');
+            try {
+                const blob = await (await import('./media-ref')).resolveReference(owner, ref, plugin.grants, signal);
+                return blob.size > 0 && /^image\/(jpeg|png|webp)$/.test(blob.type.split(';')[0].trim());
+            } catch (error) {
+                signal.throwIfAborted();
+                if (error instanceof PluginApiError && error.code !== 'NOT_FOUND') throw error;
+                return false;
+            }
+        }
         if (action === 'start') {
             const tasks = await import('./tasks'), id = await tasks.startModel(owner, args, allowed.connections, signal, plugin.grants);
             if (mode === 'job') {
@@ -112,6 +126,7 @@ export async function callPlatform(method: string, args: unknown, access: CallAc
     }
     if (group === 'media') {
         requireWrites(); permit('media.manage');
+        if (action === 'imagePrompt') return (await (await import('./media')).loadImagePrompt(owner, z.uuid().parse(args))) ?? null;
         if(action==='reclaim'){permit('jobs.run');permit('storage.reply');permit('story.history');if(mode!=='job')throw new PluginApiError('PERMISSION_DENIED','回收需要后台作业');return (await import('./reclaim')).reclaimTakes(plugin,signal,check);}
         return (await import('./media')).mediaRpc(owner, action, args, signal);
     }

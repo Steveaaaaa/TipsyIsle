@@ -1,4 +1,6 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
+import { baibaiRouteFields } from '../compatibility/baibai-route';
+import { hostHiddenKey } from '../compatibility/chat-message-codec';
 import { normalizeChatPayload } from '../pipeline/normalizer';
 import { normalizeMvuVariables } from '../pipeline/mvu-data';
 import type { ArchivedChat } from '../store/chat-archives';
@@ -14,7 +16,7 @@ const format = 'tipsy-story';
 type Bag = Record<string, any>;
 const object = (value: unknown): Bag => value && typeof value === 'object' && !Array.isArray(value) ? value as Bag : {};
 const text = (value: unknown) => typeof value === 'string' ? value : '';
-const pick = (value: unknown, keys: string[]) => Object.fromEntries(keys.filter(key => Object.hasOwn(object(value), key)).map(key => [key, object(value)[key]]));
+const pick = (value: unknown, keys: readonly string[]) => Object.fromEntries(keys.filter(key => Object.hasOwn(object(value), key)).map(key => [key, object(value)[key]]));
 type Continuation = NonNullable<ArchivedChat['continuation']>;
 const sensitive = /^(?:api[-_ ]?key|api[-_ ]?token|access[-_ ]?token|refresh[-_ ]?token|client[-_ ]?secret|authorization|password|apikeys|secrets?)$/i;
 const storySettings = /^(?:sampler\.|lorebook\.|mvu\.(?:mode|automatic|update_chat|sendas_assistant|prompt_strategy|random_header|disable_thinking|pseudo_stream)$)/;
@@ -22,7 +24,7 @@ const storySettings = /^(?:sampler\.|lorebook\.|mvu\.(?:mode|automatic|update_ch
 export interface TavernStory {
     kind: 'tavern'; fingerprint: string; characterName: string; userName: string;
     messages: ChatMessageNode[]; variables: Bag; variableReplies: number; candidates: number;
-    quickReply?: Bag; hasOtherMetadata: boolean;
+    quickReply?: Bag; chatMetadata?: Record<string, unknown>; hasOtherMetadata: boolean;
 }
 export interface TipsyStory {
     kind: 'tipsy'; fingerprint: string; chat: ArchivedChat; character: NormalizedCharacterCard;
@@ -52,7 +54,7 @@ function portableStory(source: ArchivedChat, card: NormalizedCharacterCard,plugi
     const points = (states?: Record<string, BranchState>) => states && Object.fromEntries(Object.entries(states).map(([id, point]) => [id, { ...point, continuation: limit(point.continuation) }]));
     return clean({ character: card, chat: { ...source, importedFrom: undefined,
         continuation: source.continuation && limit(source.continuation), messages: source.messages.map(node => ({ ...node,
-            nativePluginReplies: plugins?node.nativePluginReplies:undefined, nativePluginOpeningRoutes: plugins?node.nativePluginOpeningRoutes:undefined, nativeRouteAnchors: undefined,
+            nativeAttachments:plugins?node.nativeAttachments:undefined, nativePluginReplies: plugins?node.nativePluginReplies:undefined, nativePluginOpeningRoutes: plugins?node.nativePluginOpeningRoutes:undefined, nativeRouteAnchors: undefined,
             branchBases: points(node.branchBases), branchStates: points(node.branchStates) })) } }) as { chat: ArchivedChat; character: NormalizedCharacterCard };
 }
 
@@ -90,21 +92,28 @@ function readTavern(source: string, hash: string): TavernStory {
             if (Object.keys(value).length) variableReplies++;
             return normalizeMvuVariables(value).variables;
         });
+        const swipeInfo = swipes.map((_, index) => {
+            const info = object(row.swipe_info?.[index]);
+            const selectedExtra = index === selected ? row.extra : undefined;
+            const pluginExtra = pick(selectedExtra && typeof selectedExtra === 'object' && !Array.isArray(selectedExtra) ? selectedExtra : info.extra, baibaiRouteFields);
+            return { ...pick(info, ['send_date']), ...pick(info.extra, ['reasoning', 'bias', 'type']), ...pick(info, ['reasoning']), ...pluginExtra };
+        });
+        const baibaiHidden = row.is_system === true && swipeInfo[selected].bbs_hidden === true && row.is_hidden !== true;
         rows.push({ uid: `msg_${crypto.randomUUID()}`, mes: row.mes, name: row.name,
             is_user: row.is_user === true, send_date: typeof row.send_date === 'number' && Number.isFinite(new Date(row.send_date).getTime()) ? new Date(row.send_date).toISOString() : row.send_date,
             swipes, swipe_id: selected, variables, variables_initialized: row.variables_initialized,
-            extra: pick(row.extra, ['reasoning', 'bias', 'type']), swipe_info: swipes.map((_, i) => {
-                const info = object(row.swipe_info?.[i]);
-                return { ...pick(info, ['send_date']), ...pick(info.extra, ['reasoning', 'bias', 'type']), ...pick(info, ['reasoning']) };
-            }), hidden: row.is_system === true || row.is_hidden === true });
+            extra: pick(row.extra, ['reasoning', 'bias', 'type']), swipe_info: swipeInfo, baibaiHidden,
+            hidden: row.is_hidden === true || row.is_system === true && !baibaiHidden });
     }
     if (!rows.length) throw new Error('没有读到聊天消息。请在酒馆中选择「导出为 JSONL」。');
     const metadata = object(header.chat_metadata);
     const variables = normalizeMvuVariables(object(metadata.variables)).variables;
     const messages = normalizeChatPayload(rows);
+    const hidden: Record<string, boolean> = {};
     for (const [index, message] of messages.entries()) {
         message.isHidden = rows[index].hidden;
         message.swipeIds = message.swipes.map((_, swipe) => swipeId(message, swipe));
+        if (rows[index].baibaiHidden) hidden[swipeId(message)] = true;
         if (index) message.parentSwipeId = swipeId(messages[index - 1]);
         // Only the selected timeline has a known set of chat variables, at its latest floor.
         const last = index === messages.length - 1;
@@ -113,9 +122,15 @@ function readTavern(source: string, hash: string): TavernStory {
         message.extra = { ...message.extra, ...(last ? { chatVariables: variables } : {}), variables: active,
             swipeVariables: Object.fromEntries(Object.entries(bySwipe).filter(([, value]) => Object.keys(object(value)).length)) };
     }
+    const memory = pick(metadata.baibai_book, ['version', 'summaries', 'varsTemplate']);
+    if (Array.isArray(memory.summaries)) memory.summaries = memory.summaries.filter(summary => typeof summary?.id === 'string').map(summary => ({ ...summary,
+        childIds: Array.isArray(summary.childIds) ? summary.childIds.filter((id: unknown) => typeof id === 'string') : [] }));
+    const chatMetadata = { ...(Object.keys(memory).length ? { baibai_book: memory } : {}),
+        ...(Object.keys(hidden).length ? { [hostHiddenKey]: hidden } : {}) };
     return { kind: 'tavern', fingerprint: hash, characterName: (text(header.character_name) === 'unused' ? '' : text(header.character_name)) || characterName,
         userName: text(header.user_name) === 'unused' ? '' : text(header.user_name), messages, variables, variableReplies,
-        candidates: messages.reduce((total, node) => total + node.swipes.length - 1, 0), hasOtherMetadata: Object.keys(metadata).some(key => !['variables', 'quickReply', 'integrity'].includes(key)),
+        chatMetadata: Object.keys(chatMetadata).length ? chatMetadata : undefined,
+        candidates: messages.reduce((total, node) => total + node.swipes.length - 1, 0), hasOtherMetadata: Object.keys(metadata).some(key => !['variables', 'quickReply', 'integrity', 'baibai_book'].includes(key)),
         quickReply: Array.isArray(metadata.quickReply?.setList) ? { setList: metadata.quickReply.setList } : undefined };
 }
 

@@ -1,5 +1,5 @@
 import type { MessageRef, RouteAddress, StoryMessage, StoryPage, StoryRef } from '../../../packages/plugin-sdk/index.js';
-import type { ChatMessageNode } from '../../types';
+import type { ChatMessageNode, UserPersona } from '../../types';
 import { swipeId } from '../../store/chat-tree';
 import { contentHash } from '../../pipeline/content-hash';
 import { summaryContentHash } from '../../pipeline/story-summary';
@@ -11,6 +11,7 @@ export interface StoryView {
     path: ChatMessageNode[];
     storage?: PluginBuckets;
     busy: boolean;
+    persona?: UserPersona;
     readonly route?: RouteAddress | null;
 }
 export interface StoryCommit {
