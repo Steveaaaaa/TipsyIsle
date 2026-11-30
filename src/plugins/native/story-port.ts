@@ -2,6 +2,7 @@ import type { MessageRef, RouteAddress, StoryMessage, StoryPage, StoryRef } from
 import type { ChatMessageNode, UserPersona } from '../../types';
 import { swipeId } from '../../store/chat-tree';
 import { contentHash } from '../../pipeline/content-hash';
+import { hostMessageHidden } from '../../compatibility/chat-message-codec';
 import { summaryContentHash } from '../../pipeline/story-summary';
 import type { PluginBucket, PluginBuckets } from './storage';
 import { PluginApiError } from './errors';
@@ -9,6 +10,7 @@ import { PluginApiError } from './errors';
 export interface StoryView {
     ref: StoryRef | null;
     path: ChatMessageNode[];
+    chatMetadata?: Record<string, unknown>;
     storage?: PluginBuckets;
     busy: boolean;
     persona?: UserPersona;
@@ -94,23 +96,23 @@ export function replyBuckets(view: StoryView, ref: MessageRef | undefined): Plug
     return ref ? findStoryMessage(view, ref)?.nativePluginReplies?.[ref.swipeId] : undefined;
 }
 
-export function toStoryMessage(node: ChatMessageNode): StoryMessage {
+export function toStoryMessage(node: ChatMessageNode, metadata?: Record<string, unknown>): StoryMessage {
     const summary = node.storySummaries?.[swipeId(node)];
     const text = node.content.slice(0, 10_000);
     return { ref: messageRef(node), floor: node.floor, role: node.role, speaker: node.speakerName.slice(0, 100),
-        text, truncated: node.content.length > text.length, createdAt: node.createdAt ?? 0, hidden: !!node.isHidden, settled: settled(node),
+        text, truncated: node.content.length > text.length, createdAt: node.createdAt ?? 0, hidden: hostMessageHidden(node, metadata), settled: settled(node),
         summary: summary && summary.contentHash === summaryContentHash(node.content) ? summary.text.slice(0, 800) : undefined };
 }
 export function storyMessage(view: StoryView, ref: MessageRef): StoryMessage | null {
     const node = findStoryMessage(view, ref);
-    return node && settled(node) ? toStoryMessage(node) : null;
+    return node && settled(node) ? toStoryMessage(node, view.chatMetadata) : null;
 }
 export function storyPage(view: StoryView, before?: number, limit = 12): StoryPage {
     let end = Math.min(before ?? view.path.length, view.path.length);
     const messages: StoryMessage[] = [];
     while (end && messages.length < limit) {
         const node = view.path[--end];
-        if (settled(node)) messages.push(toStoryMessage(node));
+        if (settled(node)) messages.push(toStoryMessage(node, view.chatMetadata));
     }
     return { messages: messages.reverse(), nextBefore: end || null };
 }

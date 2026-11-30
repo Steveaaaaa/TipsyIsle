@@ -1,5 +1,7 @@
 import type { CharacterVisualEntry, ImageProviderKind, ImageCapability, ImageModelRequest, JobContext, JobScheduleInput, ReplyCheckpoint, MediaAction, MediaRef, StoryParticipant } from './director.js';
 export * from './director.js';
+import type { TriviumApi, TriviumDatabase, TriviumFailure, TriviumHook } from './trivium.js';
+export * from './trivium.js';
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type JsonMap = Record<string, Json>;
 export type Immutable<T, Depth extends 0[] = []> = Depth['length'] extends 6 ? T
@@ -8,12 +10,12 @@ export type Permission = 'story.read' | 'story.events' | 'storage.device' | 'sto
     | 'ui.panel' | 'composer.draft' | 'generation.contribute' | 'resources.read'
     | 'story.history' | 'story.variables' | 'story.edit' | 'story.navigate' | 'assets.read' | 'assets.write'
     | 'generation.pipeline' | 'generation.tools' | 'models.use' | 'network.request' | 'media.manage'
-    | 'index.manage' | 'services.provide' | 'services.call' | 'ui.surface' | 'ui.stage' | 'ui.export' | 'jobs.run';
+    | 'tdb.read' | 'tdb.write' | 'tdb.nativeHook' | 'index.manage' | 'services.provide' | 'services.call' | 'ui.surface' | 'ui.stage' | 'ui.export' | 'jobs.run';
 export type StoryEvent = 'story.replySaved' | 'story.routeChanged' | 'story.changed' | 'story.replyCheckpoint';
 export type PluginErrorCode = 'PERMISSION_DENIED' | 'STALE_ROUTE' | 'STALE_REPLY' | 'STORY_BUSY' | 'PLUGIN_INACTIVE'
     | 'STORAGE_CONFLICT' | 'INVALID_ARGUMENT' | 'QUOTA_EXCEEDED' | 'HOST_ERROR' | 'NOT_FOUND' | 'VERSION_CONFLICT'
     | 'UNAVAILABLE' | 'CANCELLED' | 'TIMEOUT' | 'NETWORK_ERROR' | 'SERVICE_VERSION' | 'EXPIRED';
-export interface PluginApiError extends Error { readonly name: 'PluginApiError'; readonly code: PluginErrorCode }
+export interface PluginApiError extends Error { readonly name: 'PluginApiError'; readonly code: PluginErrorCode; readonly tdb?: TriviumFailure }
 export type StorageScope = 'device' | 'route' | 'reply';
 export type MessageRole = 'assistant' | 'user' | 'system';
 export type SettingValue = string | number | boolean;
@@ -37,6 +39,9 @@ export interface PluginManifest {
     entrypoints: { main: string; migrate?: string; attachment?:string }; resources?: string[];
     commands?: CommandDeclaration[]; events?: StoryEvent[]; generation?: boolean; settings?: SettingField[];
     pipeline?: ('beforeScan' | 'afterScan')[];
+    /** 为指定集合选择宿主全文索引，可通过 host.capabilities 查询可用性。 */
+    indexes?: { collection: string; backend: 'triviumdb-bm25' }[];
+    databases?: TriviumDatabase[];
     macros?: string[];
     tools?: ToolDeclaration[];
     provides?: ServiceDeclaration[];
@@ -265,6 +270,7 @@ export interface PluginApi {
         remove(id: string): Promise<void>;
         read(input: { id: string; offset?: number; length?: number }): Promise<Immutable<{ base64: string; next: number | null }>>;
     };
+    readonly tdb: TriviumApi;
     readonly index: {
         put(input: { collection: string; documents: IndexDocument[] }): Promise<void>;
         remove(input: { collection: string; ids: string[] }): Promise<void>;
@@ -282,6 +288,7 @@ export type ReadonlyPluginApi = Pick<PluginApi, 'host' | 'hostApi' | 'context' |
     readonly storage: Pick<PluginApi['storage'], 'read' | 'readAt'>;
     readonly story: Omit<PluginApi['story'], 'preview' | 'commit' | 'undo' | 'open'>;
     readonly assets: Pick<PluginApi['assets'], 'list' | 'get' | 'entries' | 'entry'>;
+    readonly tdb: Omit<TriviumApi, 'mutate'>;
     readonly index: Pick<PluginApi['index'], 'search'>;
 };
 type Awaitable<T> = T | Promise<T>;
@@ -289,9 +296,10 @@ type EventPluginApi = Omit<PluginApi, 'ui' | 'story'> & { readonly story: Omit<P
 export interface PluginDefinition {
     personaImage?(input: Immutable<{ persona: { id: string; name: string }; values: JsonMap; mediaId?: string }>): Awaitable<{ mediaId: string | null } | { patch: StoragePatch }>;
     indexReferences?(input: Immutable<ReferenceIndexBatch>): Awaitable<ReferenceFloorResult[]>;
+    tdbHooks?: Record<string, TriviumHook>;
     onJob?: (api: EventPluginApi, job: Immutable<JobContext>) => Awaitable<void>;
     onMediaAction?: (api: EventPluginApi, event: Immutable<MediaAction>) => Awaitable<void>;
-    onReplyCheckpoint?: (api: EventPluginApi, event: Immutable<ReplyCheckpoint>) => Awaitable<void>;
+    onReplyCheckpoint?: (api: Omit<EventPluginApi, 'tdb'> & Pick<ReadonlyPluginApi, 'tdb'>, event: Immutable<ReplyCheckpoint>) => Awaitable<void>;
     commands?: Record<string, (api: PluginApi, input: Immutable<CommandInput>) => Awaitable<Panel | void>>;
     onReplySaved?: (api: EventPluginApi, event: Immutable<ReplySaved>) => Awaitable<void>;
     onRouteChanged?: (api: ReadonlyPluginApi, event: Immutable<RouteChanged>) => Awaitable<void>;

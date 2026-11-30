@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { AssetRef, HostCapabilities, Json, Permission, ServiceInfo, ServiceInput, ServiceOutput } from '../../../packages/plugin-sdk/index.js';
 import { hostApi, supportedHostApi } from '../../../packages/plugin-sdk/package-format.mjs';
 import { detectRuntimeFlavor } from '../../core/platform-bridge';
+import { nativeTriviumDatabase, nativeTriviumIndex } from '../../core/native-runtime';
 import { satisfies } from 'semver';
 import { activePlugins, assertPluginActive, type InstalledPlugin } from './catalog';
 import { assetGrant } from './asset-data';
@@ -24,6 +25,8 @@ const capabilities = async (plugin: InstalledPlugin): Promise<HostCapabilities> 
         features: ['story.routes', 'story.journal', 'story.transactions', 'assets.transactions', 'generation.stages', 'generation.tools.openai',
             'models.chat.openai', 'models.embedding.openai', 'services.v1', 'ui.isolatedLayout','story.replyCheckpoint','jobs.background','tasks.await','ui.replyMedia.v2','ui.imagePrompt','ui.stage','ui.export', ...(hasIndex ? ['index.text', 'index.vector', 'media.blobs', 'models.image.openai','models.image.moss','models.image.gemini','models.image.novelai','models.image.comfy','models.image.webui','models.image.references','models.image.actors','models.image.workflowSlots', 'models.speech.openai'] : []),
             ...(supportedHostApi(plugin.manifest) === '1.2.0' ? ['ui.replyMedia.group.v1', ...(hasIndex ? ['media.imagePrompt.v1', 'models.image.checkReference.v1','ui.personaImage.v1','story.referenceIndex.v1','generation.replyAttachment.v1'] : [])] : []),
+            ...(nativeTriviumDatabase ? ['tdb.embedded', 'tdb.tql'] : []),
+            ...(nativeTriviumIndex ? ['index.triviumdb-bm25'] : []),
             ...(runtime === 'local-gateway' ? ['models.chat.providerAdapter'] : []), runtime === 'tauri-native' ? 'network.native' : 'network.cors'],
     };
 };
@@ -79,10 +82,15 @@ export async function callPlatform(method: string, args: unknown, access: CallAc
         const { assetRead } = await import('./asset-data');
         return assetRead(workspaceStore.getState(), action, args);
     }
+    if (group === 'tdb') {
+        permit('tdb.read');
+        const { databaseRpc } = await import('./tdb-client');
+        return databaseRpc(owner, plugin.manifest.databases ?? [], writes && plugin.grants.includes('tdb.write'), action, args, signal, pkg.code, plugin.grants.includes('tdb.nativeHook'));
+    }
     if (group === 'index') {
         permit('index.manage'); if (action !== 'search') requireWrites();
         const { indexRpc } = await import('./index-client');
-        return indexRpc(owner, action, args, signal);
+        return indexRpc(owner, action, args, signal, plugin.manifest.indexes);
     }
     if (group === 'models') {
         requireWrites(); permit('models.use');

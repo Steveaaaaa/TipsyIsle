@@ -1,5 +1,9 @@
 mod compatibility;
 mod storage;
+#[cfg(windows)]
+mod plugin_index;
+#[cfg(windows)]
+mod plugin_tdb;
 mod gallery;
 mod extension_files;
 mod lan_sync;
@@ -9,7 +13,7 @@ mod updates;
 use tauri::{Manager, State};
 #[tauri::command]
 fn tipsy_runtime_info(host: State<'_, compatibility::CompatibilityHost>) -> serde_json::Value {
-    serde_json::json!({ "compatibilityOrigin": host.origin, "appUpdates": cfg!(any(target_os = "android", all(target_os = "windows", target_arch = "x86_64"))) })
+    serde_json::json!({ "compatibilityOrigin": host.origin, "triviumIndex": cfg!(windows), "triviumDatabase": cfg!(windows), "appUpdates": cfg!(any(target_os = "android", all(target_os = "windows", target_arch = "x86_64"))) })
 }
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -23,11 +27,23 @@ pub fn run() {
             let directory = app.path().app_data_dir()?;
             std::fs::create_dir_all(&directory)?;
             app.manage(storage::KvState::open(&directory.join("tipsy-isle.sqlite"))?);
+            #[cfg(windows)]
+            app.manage(std::sync::Arc::new(plugin_index::Indexes::new(directory.join("plugin-indexes"))));
+            #[cfg(windows)]
+            app.manage(std::sync::Arc::new(plugin_tdb::Databases::new(directory.join("plugin-databases"))));
             app.manage(lan_sync::LanHost::default());
             app.manage(compatibility::start(app.handle().clone())?);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![storage::tipsy_kv_get, storage::tipsy_kv_set_many, tipsy_runtime_info, gallery::tipsy_gallery_write, gallery::tipsy_gallery_remove, extension_files::tipsy_extension_files, lan_sync::tipsy_lan_control, local_network::tipsy_local_network_permission, updates::tipsy_update_check, updates::tipsy_update_download, updates::tipsy_update_install])
+        .invoke_handler(tauri::generate_handler![
+            #[cfg(windows)] plugin_tdb::tipsy_tdb_hook_answer,
+            #[cfg(windows)] plugin_tdb::tipsy_tdb_request,
+            #[cfg(windows)] plugin_tdb::tipsy_tdb_cancel,
+            #[cfg(windows)] plugin_index::tipsy_index_run,
+            #[cfg(windows)] plugin_index::tipsy_index_cancel,
+            local_network::tipsy_local_network_permission,
+            storage::tipsy_kv_get, storage::tipsy_kv_set_many, tipsy_runtime_info, gallery::tipsy_gallery_write, gallery::tipsy_gallery_remove, extension_files::tipsy_extension_files, lan_sync::tipsy_lan_control, updates::tipsy_update_check, updates::tipsy_update_download, updates::tipsy_update_install
+        ])
         .run(tauri::generate_context!())
         .expect("error while running TipsyIsle application");
 }

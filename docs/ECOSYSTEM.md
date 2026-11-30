@@ -54,6 +54,16 @@ The host API organizes capabilities into explicit domains:
 
 The ideas listed here describe what the APIs can support; they do not imply that finished plugins for every use case already exist.
 
+### Embedded full-text search on Windows
+
+Windows plugins can use the embedded database through `api.tdb`. It exposes native TQL, graph, vector and document operations, transactions and snapshots. See the [SDK declarations](../packages/plugin-sdk/trivium.d.ts) and the [TQL console example](../examples/plugins/trivium-tql).
+
+Plugins can bind an index collection to the embedded TriviumDB BM25 backend. Declare `index.manage` and add `"indexes": [{ "collection": "memory", "backend": "triviumdb-bm25" }]` to the manifest. Check for `index.triviumdb-bm25` in the features returned by `api.host.capabilities()`. The collection uses the existing `index.put/remove/search` methods. Both prompt stages support read-only text queries.
+
+The backend stores up to 5,000 documents per plugin ID and signing identity across its native collections on each device. Passing a vector returns `INVALID_ARGUMENT`. A host without this backend returns `UNAVAILABLE` for a declared collection. Other collections use the default index. Rebuild from source data when changing an existing collection's backend.
+
+The [story memory example](../examples/plugins/trivium-memory/main.ts) indexes the active route's latest 128 settled messages, using a summary or the first 2,400 characters. It rechecks each match against the current conversation, reply version, and visibility before contributing up to three excerpts.
+
 ## Build for long stories and multiple branches
 
 AIRP state changes with the story. A plugin should identify the conversation, route, and reply version it is handling. The host provides `StoryRef`, `MessageRef`, `RouteAddress`, and version information to express those boundaries.

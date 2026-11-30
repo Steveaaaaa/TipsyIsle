@@ -58,6 +58,10 @@ export function validateManifestRelationships(manifest) {
     if (manifest.referenceIndex?.commands.some(id => !manifest.commands?.some(command => command.id === id))) throw new Error('参考索引需要声明对应面板命令');
     if (manifest.referenceIndex?.partitionSetting && !manifest.settings?.some(field => field.id === manifest.referenceIndex.partitionSetting)) throw new Error('索引分区设置不存在');
     need(manifest.pipeline?.length, 'generation.pipeline');
+    need(manifest.indexes?.length, 'index.manage');
+    need(manifest.databases?.length || manifest.permissions.includes('tdb.write'), 'tdb.read');
+    need(manifest.permissions.includes('tdb.nativeHook'), 'tdb.write');
+    distinct((manifest.databases ?? []).map(db => db.name), 'TriviumDB 数据库');
     need(manifest.commands?.some(command => command.surface && command.surface !== 'dialog'), 'ui.surface');
     need(manifest.commands?.some(command => command.replyMediaLabel), 'ui.surface');
     if (manifest.commands?.some(command => command.replyMediaLabel && command.location !== 'message')) throw new Error('插图菜单操作必须声明为消息命令');
