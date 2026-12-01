@@ -7,8 +7,6 @@
   "workspaces": ["packages/plugin-sdk"],
   "description": "TipsyIsle — A local AI roleplay client built on an independent architecture for players, creators, and developers",
   "scripts": {
-    "lumina:preview": "node scripts/lumina-direction-preview.mjs",
-    "lumina:eval": "node scripts/lumina-direction-eval.mjs",
     "start": "node scripts/start-local.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.mjs",

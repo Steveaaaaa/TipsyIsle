@@ -9,10 +9,8 @@ export async function runProfileHook<Hook extends 'personaImage'|'indexReference
     assertPluginActive(plugin);
     const declared = hook === 'personaImage' ? plugin.manifest.personaImage : plugin.manifest.referenceIndex;
     if (!declared) {
-        if (!legacyProfile(plugin)) throw Error('插件未声明此扩展');
-        const legacy = await import('../../../examples/plugins/lumina-director/profile-extensions');
-        assertPluginActive(plugin); signal?.throwIfAborted();
-        return (legacy[hook] as (input:unknown)=>unknown)(input);
+        if (legacyProfile(plugin)) throw Error('请更新浮光插件后再绑定参考图或重建索引；已有记录仍可查看。');
+        throw Error('插件未声明此扩展');
     }
     const task = bindPluginTask(plugin,vmLimits.commandWall,signal);
     try {

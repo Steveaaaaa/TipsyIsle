@@ -1064,8 +1064,7 @@ async function settleStoryCandidates(result: StoryStreamResult, summaryChannel: 
                 const target = draft.messages.find(message => message.id === placeholderId)!;
                 target.content = content; target.reasoning = reasoning;
                 target.swipes[index] = { content, reasoning, extra: { reasoning_signature: candidate.reasoning_signature, tool_calls: candidate.tool_calls } };
-                if (savedDirection && 'legacy' in savedDirection) (target.luminaDirections ??= {})[swipeId(target,index)] = savedDirection.legacy;
-                else if(savedDirection) ((target.nativeAttachments ??= {})[swipeId(target,index)] ??= {})[savedDirection.id]=savedDirection.record;
+                if(savedDirection) ((target.nativeAttachments ??= {})[swipeId(target,index)] ??= {})[savedDirection.id]=savedDirection.record;
                 const fallbackTokens = estimateTokenCount(candidate.content) + (candidate.reasoning ? estimateTokenCount(candidate.reasoning) : 0);
                 const outputTokens = index === 0 ? (result.usage?.outputTokens ?? Math.max(estimatedFromStream, fallbackTokens)) : fallbackTokens;
                 target.extra = setSwipeMetrics(target, index, { durationMs, outputTokens, startedAt: undefined });

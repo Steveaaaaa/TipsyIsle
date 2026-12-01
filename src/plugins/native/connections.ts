@@ -7,7 +7,7 @@ import { enqueuePersistentOperation } from '../../store/persistence';
 import { createReactiveStore } from '../../store/reactive-store';
 import { PluginApiError } from './errors';
 import { imageProtocol, isNovelAiV5, isNovelAiV5Medium, supportsGroupReferences, workflow } from './image-protocol';
-import { profileFor } from './inline-direction/backend';
+import { profileFor } from './image-backend-profile';
 
 const key = 'native_plugin_model_connections';
 export interface Connection extends ModelConnection { baseUrl: string; apiKey: string; source: string; workflowText?:string; slotOverrides?:Record<string,[string,string]>; preservePng?:boolean; provider?: StreamCompletionRequest['provider']; headers?: Record<string, string> }

@@ -2,12 +2,13 @@ import type { Json, MessageRef, ReplyMediaItem } from '../../../packages/plugin-
 import type { InstalledPlugin } from './catalog';
 import type { ChatMessageNode } from '../../types';
 import { LUMINA_PLUGIN_ID } from './lumina-profile';
+import type { LuminaPlan } from '../../../packages/plugin-sdk/lumina-plan';
 
 export interface AttachmentRecord {owner:string; version:number; revision:string; value:Json; continuation?:Json; slots:ReplyMediaItem[]; recovery?:string}
+export interface LegacyDirectionRecord {owner:string; plan:LuminaPlan; cast:Json[]; scheduledFloor?:number; recovery?:string}
 export function attachmentProviders(plugins:InstalledPlugin[]){
     return plugins.filter(plugin=>{const spec=plugin.manifest.replyAttachment;
-        return spec ? plugin.settings[spec.modeSetting]===spec.modeValue && (!spec.enabledSetting || plugin.settings[spec.enabledSetting]!==false)
-            : plugin.manifest.id===LUMINA_PLUGIN_ID && plugin.settings.director_mode==='inline' && plugin.settings.enabled!==false;});
+        return !!spec && plugin.settings[spec.modeSetting]===spec.modeValue && (!spec.enabledSetting || plugin.settings[spec.enabledSetting]!==false);});
 }
 export function attachmentRecord(node:ChatMessageNode,ref:MessageRef,plugin:InstalledPlugin){
     const record=node.nativeAttachments?.[ref.swipeId]?.[plugin.manifest.id];

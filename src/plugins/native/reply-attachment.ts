@@ -3,7 +3,6 @@ import { assertPluginActive,bindPluginTask,loadPluginPackage,type InstalledPlugi
 import { attachmentContext } from './attachment-context';
 import type { AttachmentRecord } from './attachment-record';
 import { createEnvelopeStream } from '../../../packages/plugin-sdk/envelope-stream';
-import type { SavedDirection } from './inline-direction/session';
 import { liveStory,type StoryView } from './story-port';
 import { estimateTokenCount } from '../../pipeline/token-counter';
 import { contentHash } from '../../pipeline/content-hash';
@@ -13,7 +12,7 @@ import { callVm } from './vm-client';
 import { vmLimits } from './vm-protocol';
 import { untilAbort } from './abortable';
 
-type Saved={legacy:SavedDirection}|{id:string;record:AttachmentRecord};
+type Saved={id:string;record:AttachmentRecord};
 export interface AttachmentCandidate {prose:string;save(prose:string,floor:number):Promise<Saved>}
 export interface AttachmentSession {prefix:string;dynamic:string;delta(chunk:string):string;split(raw:string,reason?:string):AttachmentCandidate}
 const preparedSchema=z.strictObject({prefix:z.string().min(1).max(96000),compact:z.string().min(1).max(96000),dynamic:z.string().max(24000),state:z.unknown()});
@@ -25,12 +24,7 @@ export async function negotiateAttachment(providers:InstalledPlugin[],view:Story
     const check=()=>{signal.throwIfAborted();assertPluginActive(plugin);const current=liveStory();if(current.ref?.routeId!==view.ref?.routeId || current.route?.chatId!==view.route?.chatId || current.route?.routeId!==view.route?.routeId)throw Error('剧情路线已改变');};
     check();
     if(incompatible || !view.route)throw Error('本轮工具、预设或路线不支持回复附件');
-    if(!spec){
-        const {negotiate,authorDirection}=await import('./inline-direction/session');
-        const legacy=await negotiate(view,space,extensions.map(authorDirection),false);if(!legacy)return;
-        check();
-        return {...legacy,split(raw,reason){const split=legacy.split(raw,reason);return {prose:split.prose,save:async(prose,floor)=>{check();return {legacy:legacy.save(split,prose,floor)};}};}};
-    }
+    if(!spec) return;
     const author=extensions.map(raw=>(raw as {tipsy?:Record<string,unknown>}|null)?.tipsy?.[spec.tag.slice(6)]).filter(value=>value!=null);
     const preparation=bindPluginTask(plugin,vmLimits.commandWall,signal);
     const [input,pkg]=await untilAbort(Promise.all([attachmentContext(plugin,view,author),loadPluginPackage(plugin)]),preparation.signal).finally(()=>preparation.close());
