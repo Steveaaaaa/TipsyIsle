@@ -409,7 +409,12 @@ export function WorkspaceWorldbookPanel({
                 activeBookIds={activeLorebooks.map(book => book.id)} globalBookIds={state.activeLorebookIds}
                 disabled={disabled}
                 onToggleBook={(bookId, enabled) => { runStoreAction('更新世界书', () => setGlobalWorldbookEnabled(bookId, enabled)); }}
-                onToggle={(bookId, uid, enabled) => { runStoreAction('更新世界书', () => updateLorebookEntry(bookId, uid, { disabled: !enabled })); }} />
+                onToggle={(bookId, uid, enabled) => { runStoreAction('更新世界书', () => updateLorebookEntry(bookId, uid, { disabled: !enabled })); }}
+                onUpdateEntry={(bookId, uid, patch) => {
+                    const updated = runStoreAction('更新世界书词条', () => updateLorebookEntry(bookId, uid, patch));
+                    if (updated) setStatusBanner('世界书词条内容已保存。');
+                    return updated;
+                }} />
         )}
 
         {activeTab === 'bindings' && (

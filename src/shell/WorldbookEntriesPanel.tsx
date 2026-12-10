@@ -1,5 +1,6 @@
 import { AssetMoreButton } from './AssetActionMenu';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { beginSyncAssetEdit } from '../core/sync/activity';
 import type { LorebookInsertPosition, NormalizedLorebook } from '../types';
 import { EntryBrowser } from './EntryBrowser';
 import { EntryStatus } from './EntryStatus';
@@ -14,11 +15,12 @@ export const worldbookPositions: Record<LorebookInsertPosition, string> = {
 };
 
 export function WorldbookEntriesPanel({
-    books, disabled, onToggle, activeBookIds, globalBookIds, onToggleBook, onMoreBook, menuBookId,
+    books, disabled, onToggle, onUpdateEntry, activeBookIds, globalBookIds, onToggleBook, onMoreBook, menuBookId,
     bookId: controlledBookId, onBookIdChange, onImportWorldbook, importing,
 }: {
     books: NormalizedLorebook[]; disabled: boolean; activeBookIds: string[]; globalBookIds: string[];
     onToggle: (bookId: string, uid: string | number, enabled: boolean) => void;
+    onUpdateEntry: (bookId: string, uid: string | number, patch: { content: string }) => boolean;
     onToggleBook: (bookId: string, enabled: boolean) => void;
     onMoreBook?: (book: NormalizedLorebook, anchor: HTMLElement) => void;
     menuBookId?: string;
@@ -28,6 +30,10 @@ export function WorldbookEntriesPanel({
     importing?: boolean;
 }) {
     const [internalBookId, setInternalBookId] = useState('');
+    const [drafts, setDrafts] = useState<Map<string, string>>(() => new Map());
+    const [editing, setEditing] = useState<Set<string>>(() => new Set());
+    const [feedback, setFeedback] = useState('');
+    useEffect(() => editing.size ? beginSyncAssetEdit() : undefined, [editing.size > 0]);
     const rawBookId = controlledBookId ?? internalBookId;
     const setBookId = onBookIdChange ?? setInternalBookId;
     const activeBookSet = useMemo(() => new Set(activeBookIds), [activeBookIds]);
@@ -36,10 +42,19 @@ export function WorldbookEntriesPanel({
         ? (hasActiveFilterOption ? '__active__' : '')
         : (rawBookId && books.some(book => book.id === rawBookId) ? rawBookId : '');
 
-    const rows = useMemo(() => books.flatMap(book => book.entries.map(entry => ({
-        id: JSON.stringify([book.id, entry.uid]), name: entry.comment || entry.keys.join('、') || `未命名词条 ${entry.uid}`,
-        content: entry.content, enabled: !entry.disabled, group: book.name, groupId: book.id, book, entry,
-    }))), [books]);
+    const discardDraft = (id: string) => {
+        setDrafts(previous => { const next = new Map(previous); next.delete(id); return next; });
+        setEditing(previous => { const next = new Set(previous); next.delete(id); return next; });
+    };
+
+    const rows = useMemo(() => books.flatMap(book => book.entries.map(entry => {
+        const id = JSON.stringify([book.id, entry.uid]);
+        return {
+            id, name: entry.comment || entry.keys.join('、') || `未命名词条 ${entry.uid}`,
+            content: entry.content, enabled: !entry.disabled, group: book.name, groupId: book.id, book, entry,
+            dirty: drafts.has(id) && drafts.get(id) !== entry.content,
+        };
+    })), [books, drafts]);
     const rowById = useMemo(() => new Map(rows.map(row => [row.id, row])), [rows]);
     const visibleRows = useMemo(() => effectiveBookId === '__active__'
         ? rows.filter(row => activeBookSet.has(row.groupId))
@@ -86,10 +101,18 @@ export function WorldbookEntriesPanel({
         renderDetail={item => {
             const { entry, book } = rowById.get(item.id)!;
             const role = messageRoles[entry.role ?? 'system'] ?? messageRoles.system;
+            const content = drafts.get(item.id) ?? entry.content;
+            const dirty = content !== entry.content;
             return <div className="ttm-selected-entry" key={item.id}>
                 <div className="ttm-entry-detail-meta"><span>{book.name}</span><label className="ttm-detail-enabled"><input type="checkbox" role="switch" aria-label={`启用 ${item.name}`} checked={item.enabled} disabled={disabled} onChange={event => onToggle(book.id, entry.uid, event.target.checked)} /><EntryStatus enabled={item.enabled} /></label></div>
                 {!activeBookIds.includes(book.id) && <p className="ttm-entry-notice">这本世界书当前未启用。查看内容不会将它加入本轮对话；可在“所属世界书”中选择它后开启。</p>}
-                <pre className="ttm-entry-body" aria-label="词条正文">{entry.content || '（此词条暂无内容）'}</pre>
+                {editing.has(item.id) ? <textarea className="ttm-textarea ttm-entry-editor" aria-label={`${item.name} 内容`} rows={12} disabled={disabled} value={content} onChange={event => { setDrafts(previous => new Map(previous).set(item.id, event.target.value)); setFeedback(''); }} />
+                    : <pre className="ttm-entry-body" aria-label="词条正文">{entry.content || '（此词条暂无内容）'}</pre>}
+                <div className="ttm-entry-edit-actions">
+                    {editing.has(item.id) ? <><button type="button" className="ttm-btn-primary" disabled={disabled || !dirty} onClick={() => { if (onUpdateEntry(book.id, entry.uid, { content })) { discardDraft(item.id); setFeedback('内容已保存。'); } else setFeedback('保存失败，请关闭浮窗查看页面提示；编辑内容仍保留。'); }}>保存内容</button><button type="button" className="ttm-btn-secondary" onClick={() => { discardDraft(item.id); setFeedback(''); }}>取消编辑</button><small>{dirty ? '未保存 · 翻页和切换选项会保留草稿' : '内容未修改'}</small></>
+                        : <button type="button" className="ttm-btn-secondary" disabled={disabled} onClick={() => { setEditing(previous => new Set(previous).add(item.id)); setFeedback(''); }}>编辑内容</button>}
+                    {feedback && <span role="status">{feedback}</span>}
+                </div>
                 <section className="ttm-entry-explanations" aria-label="作用方式"><h4>作用方式</h4>
                     <ExplainedValue label="触发方式" value={entry.constant ? '常驻候选' : '关键词匹配'} explanation={entry.constant ? '无需关键词命中即可参与激活，仍受启用状态、预算及其他筛选条件影响。' : '按关键词和世界书的匹配规则参与激活；命中后仍可能受到概率、预算或其他条件限制。'} />
                     <p className="ttm-entry-keywords">关键词：{entry.keys.join('、') || '未设置'}{entry.secondaryKeys.length > 0 && <><br />辅助关键词：{entry.secondaryKeys.join('、')}</>}</p>
