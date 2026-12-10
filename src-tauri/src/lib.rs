@@ -62,7 +62,7 @@ pub fn run() {
             #[cfg(target_os="android")] media_queue::tipsy_media_manifest,
             #[cfg(target_os="android")] media_queue::tipsy_media_result,
             #[cfg(target_os="android")] media_queue::tipsy_media_control,
-            storage::tipsy_kv_get, storage::tipsy_kv_set_many, tipsy_runtime_info, gallery::tipsy_gallery_write, gallery::tipsy_gallery_remove, extension_files::tipsy_extension_files, lan_sync::tipsy_lan_control, updates::tipsy_update_check, updates::tipsy_update_download, updates::tipsy_update_install
+            storage::tipsy_kv_get, storage::tipsy_kv_get_chunk, storage::tipsy_kv_set_many, tipsy_runtime_info, gallery::tipsy_gallery_write, gallery::tipsy_gallery_remove, extension_files::tipsy_extension_files, lan_sync::tipsy_lan_control, updates::tipsy_update_check, updates::tipsy_update_download, updates::tipsy_update_install
         ])
         .run(tauri::generate_context!())
         .expect("error while running TipsyIsle application");

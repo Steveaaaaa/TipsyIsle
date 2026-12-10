@@ -612,6 +612,40 @@ async function readGatewaySnapshot(collection: string): Promise<unknown> {
     return ((await response.json()) as { value: unknown }).value;
 }
 
+/** Android delivers every invoke as a single Java string, so one oversized message exhausts the app heap. */
+const IPC_MESSAGE_CHARS = 1 << 19;
+async function readNativeChunked(key: string): Promise<any> {
+    const invoke = window.__TAURI_INTERNALS__!.invoke;
+    const parts: string[] = [];
+    let offset = 0;
+    for (;;) {
+        const page = await invoke<{ total: number; next: number; chunk: string }>('tipsy_kv_get_chunk', { key, offset });
+        if (page.chunk) parts.push(page.chunk);
+        if (!page.chunk || page.next >= page.total) break;
+        offset = page.next;
+    }
+    return parts.length ? JSON.parse(parts.join('')) : null;
+}
+async function writeNativeChunked(values: Record<string, unknown>): Promise<void> {
+    const invoke = window.__TAURI_INTERNALS__!.invoke;
+    const transaction = [...crypto.getRandomValues(new Uint8Array(12))].map(value => value.toString(16).padStart(2, '0')).join('');
+    let batch: Record<string, unknown> = {};
+    let size = 0;
+    const send = (commit: boolean) => invoke('tipsy_kv_set_many', { values: batch, transaction, commit }).then(() => { batch = {}; size = 0; });
+    try {
+        for (const [key, value] of Object.entries(values)) {
+            const length = JSON.stringify(value)?.length ?? 0;
+            if (size && size + length > IPC_MESSAGE_CHARS) await send(false);
+            batch[key] = value;
+            size += length;
+        }
+        await send(true);
+    } catch (error) {
+        await invoke('tipsy_kv_set_many', { values: {}, transaction, discard: true }).catch(() => {});
+        throw error;
+    }
+}
+
 export const platformStorage = {
     async loadSnapshot<T>(collection: string, fallback: T): Promise<T> {
         // A previous save failure is reported to its caller. It must not prevent a
@@ -621,7 +655,7 @@ export const platformStorage = {
         let offlineBundle: Record<string, unknown> | null | undefined;
         const read = async (key: string): Promise<any> => {
         if (flavor === 'tauri-native' && window.__TAURI_INTERNALS__?.invoke) {
-            return window.__TAURI_INTERNALS__.invoke<unknown>('tipsy_kv_get', { key });
+            return readNativeChunked(key);
         } else if (flavor === 'local-gateway') {
             return readGatewaySnapshot(key);
         }
@@ -640,7 +674,9 @@ export const platformStorage = {
         const value = await read(collection);
         const readMany = async (keys: string[]): Promise<Record<string, any>> => {
             if (flavor === 'tauri-native' && window.__TAURI_INTERNALS__?.invoke) {
-                return window.__TAURI_INTERNALS__.invoke('tipsy_kv_get', { keys });
+                const { values, oversized } = await window.__TAURI_INTERNALS__.invoke<{ values: Record<string, any>; oversized: string[] }>('tipsy_kv_get', { keys });
+                for (const key of oversized) values[key] = await readNativeChunked(key);
+                return values;
             }
             if (flavor === 'local-gateway') {
                 const response = await fetch('/api/tipsy-isle/kv-batch', {
@@ -675,7 +711,7 @@ export const platformStorage = {
             const values = encoded.writes;
             const flavor = await detectRuntimeFlavor();
             if (flavor === 'tauri-native' && window.__TAURI_INTERNALS__?.invoke) {
-                await window.__TAURI_INTERNALS__.invoke('tipsy_kv_set_many', { values });
+                await writeNativeChunked(values);
             } else if (flavor === 'local-gateway') {
                 const response = await fetch('/api/tipsy-isle/kv-batch', {
                     method: 'PUT', headers: { 'Content-Type': 'application/json' },
