@@ -11,7 +11,7 @@ import { initializeNativePlugins } from '../plugins/native/catalog';
 import { loadConnections } from '../plugins/native/connections';
 import { observeNativeRoutes } from '../plugins/native/host';
 import { initializeStoryChanges } from '../plugins/native/events';
-import { registeredSnapshots, suspendRegisteredPersistence } from '../store/persistence';
+import { acknowledgeLoadedSnapshots, registeredSnapshots, suspendRegisteredPersistence } from '../store/persistence';
 import { installWorkspaceCompatibility } from '../compatibility/workspace-host';
 import { diagnosticErrorKind, diagnosticOperation } from '../core/diagnostics';
 import { platformStorage } from '../core/platform-bridge';
@@ -48,6 +48,7 @@ export function initializeWorkspace(): Promise<void> {
             await hydrateVariablesFromPlatform(startupSnapshots.scoped_variables);
             measured('恢复变量');
             await hydrateWorkspaceFromPlatform(false, startupSnapshots);
+            acknowledgeLoadedSnapshots(startupSnapshots);
             measured('恢复工作区');
             stage = '载入扩展目录';
             await refreshExtensionCatalog();

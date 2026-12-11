@@ -515,6 +515,30 @@ test('long chat template checks follow history, settings, route text and worldbo
     } finally { await rm(outfile, { force: true }); }
 });
 
+test('hydrated JSON roots skip identical writes and persist migrations and subsequent edits', async context => {
+    const directory = resolve('node_modules/.cache');
+    await mkdir(directory, { recursive: true });
+    const outfile = resolve(directory, `hydrate-writes-${randomUUID()}.mjs`);
+    try {
+        await build({ stdin: { contents: `export * from './src/store/persistence'; export { platformStorage } from './src/core/platform-bridge';`, resolveDir: process.cwd() },
+            outfile, bundle: true, format: 'esm', platform: 'node', packages: 'external' });
+        const api = await import(pathToFileURL(outfile).href);
+        const writes = [];
+        context.mock.method(api.platformStorage, 'saveSnapshots', async values => { writes.push(values); });
+        const rows = [{ id: 'first' }];
+        let story = { rows, optional: undefined };
+        api.registerSnapshotSource('story', () => ({ ...story }));
+        api.registerSnapshotSource('migrated', () => ({ value: 2 }));
+        api.registerSnapshotSource('fresh', () => ({ value: 1 }));
+        api.acknowledgeLoadedSnapshots({ story: { rows }, migrated: { value: 1 }, fresh: null });
+        await api.persistRegisteredSnapshots();
+        assert.deepEqual(writes.at(-1), { migrated: { value: 2 }, fresh: { value: 1 } });
+        story = { rows: [...rows, { id: 'second' }], optional: 'set' };
+        await api.persistRegisteredSnapshots();
+        assert.deepEqual(writes.at(-1), { story });
+    } finally { await rm(outfile, { force: true }); }
+});
+
 test('offline storage reads one consistent envelope per load, including nested records', async context => {
     const directory = resolve('node_modules/.cache');
     await mkdir(directory, { recursive: true });

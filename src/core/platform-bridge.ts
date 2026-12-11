@@ -737,7 +737,7 @@ function readSnapshots<T extends Record<string, unknown>>(fallbacks: T): Promise
         const result = { ...fallbacks };
         for (const key of keys as Array<keyof T & string>) {
             if (roots[key] != null) result[key] = await decodeSnapshot(roots[key], read, readMany, key, parallelReads,
-                native || flavor === 'local-gateway', native || flavor === 'local-gateway' ? 96 : 16);
+                native || flavor === 'local-gateway', native || flavor === 'local-gateway' ? 384 : 16);
         }
         return result;
     });

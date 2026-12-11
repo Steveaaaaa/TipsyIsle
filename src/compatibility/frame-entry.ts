@@ -2753,12 +2753,34 @@ async function refreshScripts() {
     await loadScripts([...enabled.values()].filter(script => !runningScripts.has(script.id)), refreshToken);
     reconciledScriptTrees = trees; renderButtons();
 }
-async function mountScript(script: CardScript): Promise<{ completion: Promise<void> }> {
+function prepareStartupScripts(scripts: CardScript[]) {
+    const prepared = new Map<CardScript, Promise<string | undefined>>();
+    const sources: string[] = [];
+    const waiting: Array<(value?: string) => void> = [];
+    for (const script of scripts) {
+        if (script.content.length < 32768 || !needsAuthorWindowAdapt(script.content)) continue;
+        sources.push(adaptAvsProxyPanel(unwrapAuthorScript(script.content)));
+        prepared.set(script, new Promise(resolve => waiting.push(resolve)));
+    }
+    let worker: Worker | undefined;
+    const close = () => { worker?.terminate(); worker = undefined; waiting.forEach(resolve => resolve()); };
+    if (sources.length) {
+        try {
+            worker = new Worker(new URL('./startup-scripts.worker.ts', import.meta.url), { type: 'module' });
+            worker.onmessage = ({ data }) => waiting[data.index](data.adapted);
+            worker.onerror = worker.onmessageerror = close;
+            worker.postMessage(sources);
+        } catch { close(); }
+    }
+    return { prepared, close };
+}
+
+async function mountScript(script: CardScript, prepared?: Promise<string | undefined>): Promise<{ completion: Promise<void> }> {
     startupStage(`加载作者脚本：${script.name}`);
     scriptButtons.set(script.id, script.buttons.map(button => ({ name: button.name, visible: button.visible !== false })));
     scriptInfo.set(script.id, script.info); renderButtons();
-    const unwrapped = adaptAvsProxyPanel(unwrapAuthorScript(script.content));
-    const frame = createChild('', undefined, { ...script, content: await adaptAuthorWindow(unwrapped) });
+    const content = (prepared && await prepared) ?? await adaptAuthorWindow(adaptAvsProxyPanel(unwrapAuthorScript(script.content)));
+    const frame = createChild('', undefined, { ...script, content });
     const id = frame.dataset.compatChild!;
     const promise = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => { scriptJobs.delete(id); reject(new DOMException(`脚本初始化超时：${script.name}`, 'TimeoutError')); }, 20000);
@@ -2769,7 +2791,7 @@ async function mountScript(script: CardScript): Promise<{ completion: Promise<vo
     runningScripts.set(script.id, { frame, source: script });
     return { completion: promise };
 }
-async function loadScripts(scripts: CardScript[], bindingToken: string): Promise<void> {
+async function loadScripts(scripts: CardScript[], bindingToken: string, prepared?: Map<CardScript, Promise<string | undefined>>): Promise<void> {
     const completions: Promise<void>[] = [];
     const recordFailure = async (script: CardScript, error: unknown) => {
         if (token !== bindingToken) return;
@@ -2785,7 +2807,7 @@ async function loadScripts(scripts: CardScript[], bindingToken: string): Promise
         if (token !== bindingToken) return;
         outer.postMessage({ kind: 'compat:progress', token }, '*');
         try {
-            const { completion } = await mountScript(script);
+            const { completion } = await mountScript(script, prepared?.get(script));
             completions.push(completion.then(() => {
                 if (token !== bindingToken) return;
                 scriptFailures.delete(script.id);
@@ -3695,13 +3717,17 @@ window.addEventListener('message', event => {
         startupTask = (async () => {
             startupStage('读取角色状态');
             const startedAt = performance.now();
-            prepareReadingBookmark(data.readingBookmark);
-            applySnapshot(data.snapshot); initialScripts = data.scripts;
-            outer.postMessage({ kind: 'compat:init-applied', token, applyMs: performance.now() - startedAt }, '*');
-            await loadGallery(data.snapshot.character.id);
-            startupStage('加载扩展');
-            await loadInstalledExtensions();
-            await loadScripts((data.scripts as CardScript[]).filter(script => script.enabled), startupToken);
+            const scripts = (data.scripts as CardScript[]).filter(script => script.enabled);
+            const preparation = prepareStartupScripts(scripts);
+            try {
+                prepareReadingBookmark(data.readingBookmark);
+                applySnapshot(data.snapshot); initialScripts = data.scripts;
+                outer.postMessage({ kind: 'compat:init-applied', token, applyMs: performance.now() - startedAt }, '*');
+                await loadGallery(data.snapshot.character.id);
+                startupStage('加载扩展');
+                await loadInstalledExtensions();
+                await loadScripts(scripts, startupToken, preparation.prepared);
+            } finally { preparation.close(); }
             if (startupToken !== token) return;
             startupStage('初始化 MVU 变量');
             await initializeAuthorVariables();

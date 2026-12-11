@@ -19,6 +19,17 @@ export type WorkspaceSnapshots = {
     workspace_assets: Pick<WorkspaceState, 'characters' | 'lorebooks' | 'presets'> | null;
 };
 
+function compactItems<T>(items: T[], compact: (item: T) => { value: T; changed: boolean }): T[] {
+    let result = items;
+    items.forEach((item, index) => {
+        const next = compact(item);
+        if (!next.changed) return;
+        if (result === items) result = items.slice();
+        result[index] = next.value;
+    });
+    return result;
+}
+
 export async function hydrateWorkspaceFromPlatform(preview = true, preloaded?: WorkspaceSnapshots): Promise<void> {
     const loadedSnapshots = preloaded ?? await platformStorage.loadSnapshots<WorkspaceSnapshots>({ workspace_snapshot: null, workspace_assets: null });
     const chat = loadedSnapshots.workspace_snapshot ?? null;
@@ -28,29 +39,23 @@ export async function hydrateWorkspaceFromPlatform(preview = true, preloaded?: W
     let compacted = false;
     if (saved && typeof saved === 'object') {
         if (Array.isArray(saved.characters)) {
-            saved.characters = saved.characters.map(card => {
-                const next = compactCharacterCard(card);
-                if (next.changed) compacted = true;
-                return next.value;
-            });
+            const next = compactItems(saved.characters, compactCharacterCard);
+            compacted ||= next !== saved.characters;
+            saved.characters = next;
         }
         if (Array.isArray(saved.lorebooks)) {
-            saved.lorebooks = saved.lorebooks.map(book => {
-                const next = compactLorebook(book);
-                if (next.changed) compacted = true;
-                return next.value;
-            });
+            const next = compactItems(saved.lorebooks, compactLorebook);
+            compacted ||= next !== saved.lorebooks;
+            saved.lorebooks = next;
         }
         if (saved.storyCharacter) {
             const next = compactCharacterCard(saved.storyCharacter);
             if (next.changed) { compacted = true; saved.storyCharacter = next.value; }
         }
         if (Array.isArray(saved.storyWorldbooks)) {
-            saved.storyWorldbooks = saved.storyWorldbooks.map(book => {
-                const next = compactLorebook(book);
-                if (next.changed) compacted = true;
-                return next.value;
-            });
+            const next = compactItems(saved.storyWorldbooks, compactLorebook);
+            compacted ||= next !== saved.storyWorldbooks;
+            saved.storyWorldbooks = next;
         }
     }
     const retiredGuides = (saved?.characters ?? []).filter(isRetiredGuide);

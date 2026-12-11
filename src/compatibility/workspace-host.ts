@@ -17,6 +17,7 @@ import { generateForHelper, stopHelperGeneration, helperModelList, proxyPresetSu
 import { worldbookBindings, requestWorldbook, worldinfoSettings } from './worldbook-host';
 import type { CompatibilityProjectionTiming, CompatSnapshot } from './contracts';
 import { recordDiagnostic } from '../core/diagnostics';
+import { createPromptCommitTiming } from '../store/workspace/prompt-commit';
 import { baibaiBody, baibaiBundleIds, baibaiBundles, baibaiHash, baibaiLeaf, pruneBaibaiSummaries } from './baibai-route';
 import { captureBaibaiVectorContext } from './baibai-vector-context';
 import { compatibilityRouteAddress, compatibilityRouteIsReplacingState } from './route-address';
@@ -367,7 +368,8 @@ export function installWorkspaceCompatibility(): void {
                     const session = initializedSession, environment = templateEnvironmentRevision;
                     templateRefreshRunning = true;
                     const startupAt = performance.now();
-                    const timing: TemplateLifecycleTiming = { inputMs: 0, requestMs: 0, commitMs: 0, runs: 0, preloadMs: 0, renderMs: 0 };
+                    const commit = createPromptCommitTiming(crypto.randomUUID());
+                    const timing: TemplateLifecycleTiming = { inputMs: 0, requestMs: 0, commitMs: 0, runs: 0, preloadMs: 0, renderMs: 0, commit };
                     let attempts = 0;
                     try {
                         while (!signal?.aborted && initializedSession === session && environment === templateEnvironmentRevision) {
@@ -382,6 +384,8 @@ export function installWorkspaceCompatibility(): void {
                         const syncAt = performance.now();
                         syncCompatibilityFrame();
                         const ms = Math.round;
+                        if (timing.runs) recordDiagnostic('兼容', '开档模板提交', '成功', { elapsedMs: ms(timing.commitMs),
+                            detail: `等待事务 ${ms(commit.queueMs)} ms；领取 ${ms(commit.claimMs)} ms；等待已有保存 ${ms(commit.pendingSaveMs)} ms；校验及发布 ${ms(commit.validatePublishMs)} ms；存档 ${ms(commit.snapshotSaveMs)} ms（编码 ${ms(commit.snapshot.encodeMs)} ms，写入 ${ms(commit.snapshot.writeMs)} ms，${commit.snapshot.records} 条记录）；完成确认 ${ms(commit.acknowledgeMs)} ms` }, commit.requestId.slice(0, 8));
                         recordDiagnostic('兼容', '开档模板分解', '成功', { stage: params.startupPass === 'confirm' ? '启动事件后确认' : '兼容页就绪后预载',
                             elapsedMs: ms(performance.now() - startupAt),
                             detail: `预载总计 ${ms(timing.preloadMs)} ms（组装输入 ${ms(timing.inputMs)} ms，模板请求 ${ms(timing.requestMs)} ms，提交 ${ms(timing.commitMs)} ms，执行 ${timing.runs} 次）；楼层模板渲染 ${ms(timing.renderMs)} ms；宿主同步 ${ms(performance.now() - syncAt)} ms；检查 ${attempts} 轮` });

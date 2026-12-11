@@ -92,6 +92,7 @@ export function syncPresetScriptsFromLibrary(
     const inUseExt = (inUsePreset.rawData?.extensions as Record<string, any> | undefined) ?? {};
     const inUseHelper = inUseExt.tavern_helper as Record<string, unknown> | undefined;
     if (liveScripts === undefined && !Array.isArray(inUseHelper?.scripts)) return inUsePreset;
+    if (_.isEqual(inUseHelper?.scripts, liveScripts ?? [])) return inUsePreset;
     const clonedPreset = cloneStateValue(inUsePreset);
     const clonedExt = (clonedPreset.rawData?.extensions as Record<string, any> | undefined) ?? {};
     const clonedHelper = clonedExt.tavern_helper as Record<string, unknown> | undefined;

@@ -23,6 +23,21 @@ export function acknowledgeSnapshots(snapshots: Record<string, unknown>): void {
     for (const [key, value] of Object.entries(snapshots)) if (sources.has(key)) savedSources.set(key, value);
 }
 
+/** A cold start has just read these JSON roots from durable storage. Keep the
+ * source baseline only for an exact match, so migrations still get persisted. */
+export function acknowledgeLoadedSnapshots(loaded: Record<string, unknown>): void {
+    for (const [key, stored] of Object.entries(loaded)) {
+        const current = sources.get(key)?.();
+        if (!current || typeof current !== 'object' || !stored || typeof stored !== 'object') continue;
+        const fields = current as Record<string, unknown>;
+        const saved = stored as Record<string, unknown>;
+        // JSON omits undefined optional fields on disk. Objects and arrays in
+        // registered sources are immutable and can be compared by identity.
+        if (Object.keys(saved).every(name => Object.hasOwn(fields, name) && fields[name] === saved[name]) &&
+            Object.keys(fields).every(name => fields[name] === undefined || Object.hasOwn(saved, name))) savedSources.set(key, current);
+    }
+}
+
 function changedSnapshots(): Record<string, unknown> {
     return Object.fromEntries([...sources].flatMap(([key, read]) => {
         const value = read();

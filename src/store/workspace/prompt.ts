@@ -28,6 +28,7 @@ import { setStatusBanner } from './notice';
 import { getEffectiveMvuSettings, getActiveChatMessages, authorMessageRevision, preserveAuthorMessageRevision } from './queries';
 import { formatMessageWithoutTemplate } from './message-format';
 import { persistWorkspaceNow } from './storage';
+import type { PromptCommitTiming } from './prompt-commit';
 
 let previewConsumers = 0;
 
@@ -221,7 +222,7 @@ let renderingJob: Promise<void> | undefined;
 
 export function currentTemplateJobs() { return { preload: preloadJob?.promise, rendering: renderingJob }; }
 
-let templateCommit: (result: AssembledPromptResult, input: AssemblePromptInput, signal?: AbortSignal) => Promise<void>;
+let templateCommit: (result: AssembledPromptResult, input: AssemblePromptInput, signal?: AbortSignal, timing?: PromptCommitTiming) => Promise<void>;
 
 export function connectTemplateCommit(commit: typeof templateCommit) { templateCommit = commit; }
 
@@ -260,7 +261,7 @@ function contentFingerprint(content: string) {
     return `${content.length}:${left >>> 0}:${right >>> 0}`;
 }
 
-interface TemplatePreloadTiming { inputMs: number; requestMs: number; commitMs: number; runs: number }
+interface TemplatePreloadTiming { inputMs: number; requestMs: number; commitMs: number; runs: number; commit?: PromptCommitTiming }
 export interface TemplateLifecycleTiming extends TemplatePreloadTiming { preloadMs: number; renderMs: number }
 
 export async function ensureTemplatePreload(force = false, timing?: TemplatePreloadTiming): Promise<void> {
@@ -288,7 +289,7 @@ export async function ensureTemplatePreload(force = false, timing?: TemplatePrel
         const result = await runPromptPipelineAsync(input, undefined, true);
         const commitAt = timing ? performance.now() : 0;
         if (timing) { timing.requestMs += commitAt - requestAt; timing.runs++; }
-        await templateCommit(result, input);
+        await templateCommit(result, input, undefined, timing?.commit);
         if (timing) timing.commitMs += performance.now() - commitAt;
         preloadSignature = signature;
         if (result.compatibilityWarnings?.length) setStatusBanner(result.compatibilityWarnings[0]);
