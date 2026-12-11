@@ -1,7 +1,7 @@
 import { showNotification } from '../store/notification-store';
 import { compatibilityOrigin } from '../core/native-runtime';
 import { compatibilityDiagnosticStates, diagnosticLabel, diagnosticOperation, recordDiagnostic } from '../core/diagnostics';
-import { packSessionMessages, sessionResources, sessionSnapshot, type SessionResources } from './session-resources';
+import { packSessionAssetText, packSessionMessages, sessionResources, sessionSnapshot, type SessionResources } from './session-resources';
 import type { CompatibilityHost, CompatibilityLoadReport, CompatibilityScriptButton, CompatSnapshot, CompatSnapshotDelta, CompatibilityDeltaTiming, CompatibilityPromptDispatchTiming, CompatibilitySnapshotTiming, RuntimeResult } from './contracts';
 import { initialTemplateHistory, templateAssetFields, templateAssetGroups, templateHistoryDelta, type TemplateAssets, type TemplateHistory, type TemplateHistoryDelta } from './template-transport';
 import type { AssemblePromptInput } from '../pipeline/prompt-assembler';
@@ -241,8 +241,14 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
             const changed = Object.fromEntries(Object.entries(resources).filter(([key, value]) => !previous || previous[key as keyof SessionResources] !== value));
             const snapshot = sessionSnapshot(lastSnapshot);
             const { rows, copies } = packSessionMessages(snapshot.messages);
-            const packet = { kind: 'compat:init', token: endpoint.token, snapshot: { ...snapshot, messages: rows }, messageTextCopies: copies, resources: changed,
-                scripts: host.scripts(), readingBookmark: readReadingBookmark(session) };
+            // The flat script list shares its data buckets with scriptVariables
+            // and the global tree can share nodes with extensionVariables.
+            const initialAssets = { assetCatalog: snapshot.assetCatalog, scriptTrees: snapshot.scriptTrees, scriptVariables: snapshot.scriptVariables,
+                extensionVariables: snapshot.extensionVariables, resources: changed, scripts: host.scripts() };
+            const { assets, text } = data.sessionAssetText === true ? packSessionAssetText(initialAssets) : { assets: initialAssets, text: undefined };
+            const { resources: packedResources, scripts, ...snapshotAssets } = assets;
+            const packet = { kind: 'compat:init', token: endpoint.token, snapshot: { ...snapshot, ...snapshotAssets, messages: rows },
+                messageTextCopies: copies, resources: packedResources, scripts, assetText: text?.size ? text : undefined, readingBookmark: readReadingBookmark(session) };
             const sendAt = performance.now();
             win.postMessage(packet, compatibilityOrigin);
             binding.templateHistory = initialTemplateHistory(lastSnapshot.messages);

@@ -24,6 +24,27 @@ test('initial history transport restores exact active and inactive swipe values 
     assert.deepEqual(rows, original);
 });
 
+test('initial asset transport shares repeated large strings and restores the original graph', async () => {
+    const compiled = await build({ entryPoints: ['src/compatibility/session-resources.ts'], bundle: true, platform: 'node', format: 'esm', write: false });
+    const { packSessionAssetText, restoreSessionAssetText } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].contents).toString('base64')}`);
+    const source = '脚本🌏'.repeat(2048);
+    const original = { trees: [{ content: source }], catalog: { content: source }, scripts: [{ content: source }], data: { text: source } };
+    original.catalog.shared = original.trees[0];
+    Object.defineProperty(original.scripts, '__proto__', { value: source, enumerable: true });
+    const packet = structuredClone(packSessionAssetText(original));
+    assert.equal(packet.text.size, 1);
+    assert.equal(packet.assets.catalog.content, packet.assets.scripts[0].content);
+    restoreSessionAssetText(packet.assets, packet.text);
+    assert.deepEqual(packet.assets, structuredClone(original));
+    assert.equal(packet.assets.catalog.shared, packet.assets.trees[0]);
+    assert.equal(original.trees[0].content, source);
+
+    const withMap = { ...original, aliases: new Map([['tree', original.trees[0]]]) };
+    const fallback = structuredClone(packSessionAssetText(withMap));
+    assert.equal(fallback.text.size, 0);
+    assert.equal(fallback.assets.aliases.get('tree'), fallback.assets.trees[0]);
+});
+
 test('name macros avoid loading variables and variable macros share the current write scope', async () => {
     const compiled = await build({ entryPoints: ['src/pipeline/macro-regex-engine.ts'], bundle: true, platform: 'browser', format: 'esm', write: false });
     const { evaluateMacros } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].contents).toString('base64')}`);

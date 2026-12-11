@@ -7,7 +7,7 @@ import { loadGallery, installGallery, galleryMarkup } from './gallery-runtime';
 import { StreamingView, mountAuthorLoading } from '../shell/streaming-view';
 import { preserveReadingAnchor, observeComponentSizes, rememberComponentSize } from '../shell/stream-layout';
 import { resolveReplyJumpMode, type ReplyJumpMode } from '../shell/reading-navigation';
-import { restoreSessionMessages, type SessionResources } from './session-resources';
+import { restoreSessionAssetText, restoreSessionMessages, type SessionResources } from './session-resources';
 import './reading-host.css';
 import { applyReadingPresentation, type ReadingPresentation } from '../theme/reading-presentation';
 import _ from 'lodash';
@@ -3657,7 +3657,7 @@ window.addEventListener('message', event => {
         checkExtensionOverlay();
         return;
     }
-    if (data.kind === 'compat:ping') { outer.postMessage({ kind: 'compat:hello', documentId }, '*'); return; }
+    if (data.kind === 'compat:ping') { announceCompatibility(); return; }
     if (data.kind === 'compat:binding') {
         if (token !== data.token) {
             transportedTemplateAssets = {};
@@ -3677,6 +3677,10 @@ window.addEventListener('message', event => {
     }
     if (data.kind === 'compat:init' && data.token === token) {
         outer.postMessage({ kind: 'compat:init-received', token }, '*');
+        if (data.assetText) {
+            const { assetCatalog, scriptTrees, scriptVariables, extensionVariables } = data.snapshot;
+            restoreSessionAssetText([assetCatalog, scriptTrees, scriptVariables, extensionVariables, data.resources, data.scripts], data.assetText);
+        }
         if (data.messageTextCopies) restoreSessionMessages(data.snapshot.messages, data.messageTextCopies);
         transportedTemplateHistory = initialTemplateHistory(data.snapshot.messages, true);
         Object.assign(retainedResources, data.resources);
@@ -4007,4 +4011,5 @@ window.addEventListener('message', event => {
         }
     });
 });
-outer.postMessage({ kind: 'compat:hello', documentId }, '*');
+function announceCompatibility() { outer.postMessage({ kind: 'compat:hello', documentId, sessionAssetText: true }, '*'); }
+announceCompatibility();

@@ -59,6 +59,7 @@ export async function adaptAuthorWindow(source: string, sourceType: 'unambiguous
     const { parse } = await import('@babel/parser');
     const ast = parse(source, {
         sourceType,
+        attachComment: false,
         errorRecovery: true,
         allowAwaitOutsideFunction: true,
         allowReturnOutsideFunction: true,
