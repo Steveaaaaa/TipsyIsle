@@ -21,9 +21,17 @@ export interface ContextBudget {
 export const contextMargin = (limit: number) => Math.ceil(limit * 0.05);
 type Count = (text: string) => number;
 const encoder = new TextEncoder();
+const byteCount: Count = text => encoder.encode(text).byteLength;
+function usesByteBudget(model: string | undefined, selection: TokenizerSelection | undefined) {
+    return selection === 'estimate' || ((!selection || selection === 'auto') && !/^(?:gpt-(?:3\.5|4(?:o|\.\d+)?|5|6)|o[1-9])(?:-|\.|$)/i.test(model ?? ''));
+}
 export function guardCounter(model: string | undefined, selection: TokenizerSelection | undefined, count: Count): Count {
-    return selection === 'estimate' || ((!selection || selection === 'auto') && !/^(?:gpt-(?:3\.5|4(?:o|\.\d+)?|5|6)|o[1-9])(?:-|\.|$)/i.test(model ?? ''))
-        ? text => encoder.encode(text).byteLength : count;
+    return usesByteBudget(model, selection) ? byteCount : count;
+}
+export async function prepareGuardCounter(model: string | undefined, selection?: TokenizerSelection): Promise<Count> {
+    if (usesByteBudget(model, selection)) return byteCount;
+    const { prepareTokenCounter } = await import('./token-counter');
+    return prepareTokenCounter(model, selection);
 }
 export function messageCost(message: CompletionRequestMessage, count: Count) {
     const imageCost = 16384;

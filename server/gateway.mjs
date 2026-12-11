@@ -156,12 +156,21 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/tipsy-isle/kv-batch' && req.method === 'POST') {
-    const { keys, compress } = JSON.parse(await readBody(req));
+    const { keys, compress, paged } = JSON.parse(await readBody(req));
     if (!Array.isArray(keys) || !keys.every(key => typeof key === 'string')) throw new Error('Invalid snapshot keys');
     // Storage writes already encode complete JSON values. Forward them without
     // materializing and re-encoding the message history on the gateway thread.
-    const fields = keys.map(key => `${JSON.stringify(key)}:${getStmt.get(key)?.value ?? 'null'}`);
-    const json = `{"values":{${fields.join(',')}}}`;
+    const fields = [];
+    let bytes = 0;
+    for (const key of keys) {
+      const field = `${JSON.stringify(key)}:${getStmt.get(key)?.value ?? 'null'}`;
+      if (paged) {
+        bytes += Buffer.byteLength(field) + 1;
+        if (fields.length && bytes > (2 << 20)) break;
+      }
+      fields.push(field);
+    }
+    const json = `{"values":{${fields.join(',')}}${paged ? `,"consumed":${fields.length}` : ''}}`;
     if (compress === true && json.length >= 32768 && /(?:^|,\s*)gzip\s*(?:,|$)/i.test(req.headers['accept-encoding'] ?? '')) {
       const body = await gzipJson(json, { level: 1 });
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip' });

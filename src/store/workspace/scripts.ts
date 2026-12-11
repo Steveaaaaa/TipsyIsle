@@ -1,4 +1,5 @@
 import { cloneStateValue } from '../reactive-store';
+import _ from 'lodash';
 import { scopedVariableStore, replaceExtensionVariables } from '../scoped-variable-store';
 import { normalizeScriptTrees, scriptsFromTrees, type ScriptScope, type ScriptTrees } from '../../compatibility/script-trees';
 import type { NormalizedCharacterCard, NormalizedPreset } from '../../types';
@@ -69,6 +70,8 @@ export function syncCharacterScriptsFromLibrary(
     const liveScripts = ((liveCard.extensions?.tavern_helper ?? liveCard.extensions?.TavernHelper) as { scripts?: unknown[] } | undefined)?.scripts;
     const storyHelper = (storyCharacter.extensions?.tavern_helper ?? storyCharacter.extensions?.TavernHelper) as Record<string, unknown> | undefined;
     if (liveScripts === undefined && !Array.isArray(storyHelper?.scripts)) return storyCharacter;
+    if (storyCharacter.extensions?.tavern_helper && !Object.hasOwn(storyCharacter.extensions, 'TavernHelper')
+        && _.isEqual(storyHelper?.scripts, liveScripts ?? [])) return storyCharacter;
     const clonedStory = cloneStateValue(storyCharacter);
     const clonedHelper = (clonedStory.extensions?.tavern_helper ?? clonedStory.extensions?.TavernHelper) as Record<string, unknown> | undefined;
     const nextExt: Record<string, unknown> = { ...(clonedStory.extensions ?? {}) };

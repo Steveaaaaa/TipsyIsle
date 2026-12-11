@@ -209,13 +209,70 @@ export function branchOptions(nodes: ChatMessageNode[]): Array<{ id: string; lab
 export interface StoryRoute { key: string; nodeId: string; swipe: number; label: string; depth: number; path: ChatMessageNode[] }
 const routeCache = new WeakMap<ChatMessageNode[], StoryRoute[]>();
 const pointCache = new WeakMap<ChatMessageNode[], Map<string, StoryRoute[]>>();
-export function storyRoutes(nodes: ChatMessageNode[]): StoryRoute[] {
-    const cached = routeCache.get(nodes); if (cached) return cached;
+function continuedSwipes(nodes: ChatMessageNode[]) {
     const byId = nodeIndex(nodes);
-    const continued = new Set(nodes.flatMap(node => {
+    return new Set(nodes.flatMap(node => {
         const parent = node.parentId && byId.get(node.parentId);
         return parent ? [`${parent.id}@${node.parentSwipeId ?? swipeId(parent)}`] : [];
     }));
+}
+
+// Ordinary row rendering needs counts, while the route picker also needs full paths.
+// Count endpoints below each family in one traversal, including disconnected roots.
+const countCache = new WeakMap<ChatMessageNode[], { total: number; families: Map<string, number> }>();
+function routeCounts(nodes: ChatMessageNode[]) {
+    const cached = countCache.get(nodes);
+    if (cached) return cached;
+    const byId = nodeIndex(nodes), continued = continuedSwipes(nodes);
+    const children = new Map<string, ChatMessageNode[]>();
+    const roots: ChatMessageNode[] = [];
+    for (const node of nodes) {
+        if (!node.parentId || !byId.has(node.parentId)) roots.push(node);
+        else {
+            const list = children.get(node.parentId);
+            if (list) list.push(node); else children.set(node.parentId, [node]);
+        }
+    }
+    const families = new Map<string, number>(), active = new Set<string>();
+    const stack: Array<{ node: ChatMessageNode; start?: number }> = roots.map(node => ({ node }));
+    let total = 0, visited = 0;
+    if (byId.size === nodes.length) while (stack.length) {
+        const { node, start } = stack.pop()!;
+        const family = node.branchOrigin ?? node.id;
+        if (start !== undefined) {
+            families.set(family, (families.get(family) ?? 0) + total - start);
+            active.delete(family);
+            continue;
+        }
+        visited++;
+        // A family repeated on one path contributes that endpoint only once.
+        if (!active.has(family)) { active.add(family); stack.push({ node, start: total }); }
+        if (node.floor !== 0) node.swipes.forEach((_, index) => { if (!continued.has(routeKey(node, index))) total++; });
+        for (const child of children.get(node.id) ?? []) stack.push({ node: child });
+    }
+    if (visited !== nodes.length) {
+        // Older malformed graphs can contain cycles or duplicate IDs. Preserve
+        // activePath's existing cycle handling for them.
+        families.clear();
+        const routes = storyRoutes(nodes);
+        total = routes.length;
+        for (const route of routes) for (const family of new Set(route.path.map(item => item.branchOrigin ?? item.id))) {
+            families.set(family, (families.get(family) ?? 0) + 1);
+        }
+    }
+    const result = { total, families };
+    if (!isDraft(nodes)) countCache.set(nodes, result);
+    return result;
+}
+export function storyRouteCount(nodes: ChatMessageNode[]) { return routeCounts(nodes).total; }
+export function routeCountAt(nodes: ChatMessageNode[], id: string) {
+    const node = nodeIndex(nodes).get(id);
+    return node && node.floor !== 0 ? routeCounts(nodes).families.get(node.branchOrigin ?? id) ?? 0 : 0;
+}
+
+export function storyRoutes(nodes: ChatMessageNode[]): StoryRoute[] {
+    const cached = routeCache.get(nodes); if (cached) return cached;
+    const continued = continuedSwipes(nodes);
     const result = nodes.flatMap(node => node.swipes.flatMap((_, index) => {
         if (node.floor === 0) return [];
         const key = routeKey(node, index);

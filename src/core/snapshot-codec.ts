@@ -249,7 +249,7 @@ export async function encodeSnapshots(snapshots: Record<string, any>, references
 type SnapshotLink = { parent: Record<string, any>; field: string; key: string };
 type DecodingRecord = { value: any; links: SnapshotLink[]; resolving?: boolean };
 
-export async function decodeSnapshot(value: any, read: (key: string) => Promise<any>, readMany?: (keys: string[]) => Promise<Record<string, any>>, collection?: string, parallelReads = 1, ownsJson = false): Promise<any> {
+export async function decodeSnapshot(value: any, read: (key: string) => Promise<any>, readMany?: (keys: string[]) => Promise<Record<string, any>>, collection?: string, parallelReads = 1, ownsJson = false, batchSize = 16): Promise<any> {
     if (value?.$format !== format) return value;
     const records = new Map<string, DecodingRecord>();
     const missing = new Set<string>();
@@ -303,11 +303,23 @@ export async function decodeSnapshot(value: any, read: (key: string) => Promise<
         missing.clear();
         const small = keys.filter(key => !key.startsWith('snapshot-record:assets:'));
         for (const key of keys) if (key.startsWith('snapshot-record:assets:')) await loadBatch([key]);
-        for (let offset = 0; offset < small.length; offset += 16 * parallelReads) {
-            const reads: Promise<void>[] = [];
-            for (let i = offset; i < Math.min(small.length, offset + 16 * parallelReads); i += 16) reads.push(loadBatch(small.slice(i, i + 16)));
-            // Never release the storage queue while another batch is still reading.
-            for (const result of await Promise.allSettled(reads)) if (result.status === 'rejected') throw result.reason;
+        let offset = 0;
+        const drain = async () => {
+            try {
+                while (offset < small.length) {
+                    const start = offset;
+                    offset += batchSize;
+                    await loadBatch(small.slice(start, offset));
+                }
+            } catch (error) {
+                offset = small.length;
+                throw error;
+            }
+        };
+        // Let a free reader start the next batch, but drain pending reads on failure.
+        const readers = Math.min(parallelReads, Math.ceil(small.length / batchSize));
+        for (const result of await Promise.allSettled(Array.from({ length: readers }, drain))) {
+            if (result.status === 'rejected') throw result.reason;
         }
     }
     const resolve = (record: DecodingRecord): any => {

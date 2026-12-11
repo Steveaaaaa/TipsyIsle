@@ -25,14 +25,22 @@ function serialize(task: () => Promise<void>) {
 
 export function draftReceiver(target: Target) {
     if (!androidGenerationAvailable()) return undefined;
-    return (id: string) => serialize(async () => {
-        const draft = {...target, id, mime: target.stream ? '' : 'application/json'};
-        const previous = current;
-        await persistWorkspaceNow();
-        await write(draft);
-        current = draft;
-        if (previous?.message === draft.message && previous.id !== id) await action(previous.id, 'release');
-    }).then(() => current?.id === id);
+    return (id: string) => {
+        const queuedAt = performance.now();
+        return serialize(async () => {
+            const draft = {...target, id, mime: target.stream ? '' : 'application/json'};
+            const previous = current;
+            const startedAt = performance.now();
+            await persistWorkspaceNow();
+            const savedAt = performance.now();
+            await write(draft);
+            current = draft;
+            if (previous?.message === draft.message && previous.id !== id) await action(previous.id, 'release');
+            const elapsedMs = Math.round(performance.now() - queuedAt);
+            if (elapsedMs >= 100) recordDiagnostic('生成', '请求前保存后台草稿', '成功', { elapsedMs,
+                detail: `等待草稿队列 ${Math.round(startedAt - queuedAt)} ms；确认工作区保存 ${Math.round(savedAt - startedAt)} ms；登记草稿及释放旧记录 ${Math.round(performance.now() - savedAt)} ms` });
+        }).then(() => current?.id === id);
+    };
 }
 
 export async function clearAndroidDraft(message: string) {

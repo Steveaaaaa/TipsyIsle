@@ -8,7 +8,7 @@ export interface TokenCounterTiming {
 type Counter = (text: string, timing?: TokenCounterTiming) => number;
 type TextCounter = (text: string) => number;
 type PromptTokenCounter = TextCounter & { createIncremental?: () => TextCounter };
-const counters = new Map<string, Promise<{ count: Counter; createIncremental: () => TextCounter }>>();
+const counters = new Map<string, Promise<{ count: Counter; createIncremental: () => TextCounter; plain: PromptTokenCounter }>>();
 
 export function estimateTokenCount(text: string): number {
     let cjk = 0;
@@ -47,14 +47,16 @@ export async function prepareTokenCounter(model = '', selection: TokenizerSelect
             }
             return count;
         };
-        return { count, createIncremental: () => tokenizer.createIncrementalCounter(options).update };
+        const createIncremental = () => tokenizer.createIncrementalCounter(options).update;
+        return { count, createIncremental, plain: Object.assign((text: string) => count(text), { createIncremental }) };
     })());
-    const { count, createIncremental } = await counters.get(encoding)!;
-    if (timing) timing.initializeMs += performance.now() - startedAt;
+    const { count, createIncremental, plain } = await counters.get(encoding)!;
+    if (!timing) return plain;
+    timing.initializeMs += performance.now() - startedAt;
     return Object.assign((text: string) => count(text, timing), {
         createIncremental: () => {
             const update = createIncremental();
-            return timing ? (text: string) => measureCount(update, text, timing) : update;
+            return (text: string) => measureCount(update, text, timing);
         },
     });
 }

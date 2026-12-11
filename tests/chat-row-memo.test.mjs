@@ -8,7 +8,7 @@ async function bundle(entry) {
     return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 }
 
-const { routesAt } = await bundle('src/store/chat-tree.ts');
+const { routesAt, storyRoutes, routeCountAt, storyRouteCount } = await bundle('src/store/chat-tree.ts');
 const streamSource = fs.readFileSync('src/shell/VirtualChatStream.tsx', 'utf8');
 const readingSource = fs.readFileSync('src/shell/ConversationReading.tsx', 'utf8');
 const composerSource = fs.readFileSync('src/shell/useConversationComposer.ts', 'utf8');
@@ -44,6 +44,20 @@ test('routeCount survives messages identity churn, which is why the row takes a 
     assert.equal(routesAt(nodes, 'm0').length, 0);
 });
 
+test('row counts match the route picker with shared ancestry, swipes and repeated branch families', () => {
+    const nodes = chain(45);
+    for (let i = 2; i < 40; i += 2) {
+        const base = nodes[i];
+        base.swipes.push('alternate');
+        nodes.push({ ...node(`fork${i}`, i + 1, base.id), branchOrigin: 'm1', parentSwipeId: `${base.id}:1` });
+    }
+    nodes.push(node('orphan', 1, 'removed'));
+    for (const graph of [nodes, [...nodes, node('cycle', 1, 'cycle')]]) {
+        assert.equal(storyRouteCount(graph), storyRoutes(graph).length);
+        for (const node of graph) assert.equal(routeCountAt(graph, node.id), routesAt(graph, node.id).length, node.id);
+    }
+});
+
 test('the chat row is memoized', () => {
     assert.match(streamSource, /const MessageRow = memo\(function MessageRow\(/);
 });
@@ -73,7 +87,7 @@ test('the parent still computes every row prop the row needs', () => {
 test('the parent skips the story-route lookup for rows that cannot show the route button', () => {
     const parent = streamSource.slice(streamSource.indexOf('export function VirtualChatStream('));
     // The button only renders for `!freeChat && node.floor > 0`, so the lookup must be gated the same way.
-    assert.ok(parent.includes('routeCount={freeChat || node.floor === 0 ? 0 : routesAt(allMessages, node.id).length}'),
+    assert.ok(parent.includes('routeCount={freeChat || node.floor === 0 ? 0 : routeCountAt(allMessages, node.id)}'),
         'routesAt runs for free chat and for floor 0, where the route button never renders');
 });
 

@@ -126,6 +126,7 @@ export class TemplateRuntime {
     private currentWorldInfo: LorebookEntry | undefined;
     private roleMessageCache?: { messages: ChatMessageNode[]; byId: Map<string, number>; last: Map<ChatMessageNode['role'], ChatMessageNode>; visibleLast: Map<ChatMessageNode['role'], ChatMessageNode> };
     private eventLorebooks?: NormalizedLorebook[];
+    private loaderDecorators = new WeakMap<LorebookEntry, { content: string; positions: Set<string> }>();
     private sandbox?: TemplateSandbox;
     private getSandbox(): TemplateSandbox | undefined {
         if (!this.features.sandbox || typeof document === 'undefined') return undefined;
@@ -513,13 +514,14 @@ export class TemplateRuntime {
         this.synchronizedSources = { scopes, messages };
         const current = this.currentMessageId;
         const oldInputs = this.input.messages;
-        const values: Record<string, Record<string, any>> = {};
+        const sameMessages = previous?.messages === messages;
+        const values: Record<string, Record<string, any>> = sameMessages ? this.input.initialMessageVariables! : {};
         const globals = previous?.scopes.global === scopes.global ? this.input.initialGlobalVariables : structuredClone(scopes.global);
         const local = previous?.scopes.chat === scopes.chat ? this.input.initialLocalVariables : structuredClone(scopes.chat);
         if (previous?.scopes.global !== scopes.global) replaceObject(this.globals, structuredClone(scopes.global));
         if (previous?.scopes.chat !== scopes.chat) replaceObject(this.localVariables, structuredClone(scopes.chat));
         const oldValues = this.input.initialMessageVariables;
-        const nextInputs = messages.map((node, index) => {
+        const nextInputs = sameMessages ? oldInputs : messages.map((node, index) => {
             const old = previous?.messages[index];
             if (old === node) {
                 values[node.id] = oldValues![node.id];
@@ -535,7 +537,7 @@ export class TemplateRuntime {
             // Template content edits only replace the row and its active swipe.
             return { ...node, swipes: [...node.swipes] };
         });
-        for (const id of Object.keys(this.swipeVariables)) if (!Object.hasOwn(values, id)) {
+        if (!sameMessages) for (const id of Object.keys(this.swipeVariables)) if (!Object.hasOwn(values, id)) {
             delete this.swipeVariables[id]; delete this.initializedSwipes[id]; delete this.messageVariables[id];
         }
         this.input = { ...this.input, messages: nextInputs, initialGlobalVariables: globals, initialLocalVariables: local, initialMessageVariables: values };
@@ -674,12 +676,22 @@ export class TemplateRuntime {
         const [kind, when] = stage.split('_');
         if (!this.features.enabled || (kind === 'generate' ? !this.features.generate_loader_enabled || this.environment.runType !== 'preparation' && !this.features.generate_enabled : !this.features.render_loader_enabled || !this.features.render_enabled)) return '';
         const prefix = `[${kind.toUpperCase()}:${index === undefined ? '' : `${index}:`}${when.toUpperCase()}]`;
-        if (!this.workingLorebooks.some(book => book.entries.some(entry => entry.comment.startsWith(prefix) || entry.content.startsWith('@@') && entry.content.includes(`@@${stage}`)))) return '';
-        const candidates = this.enabledEntries().filter(entry => {
-            if (initialEntry(entry) || entry.comment.includes('@INJECT') || parseWorldInfoDecorators(entry.content).has('only_preload')) return false;
-            const decorator = parseWorldInfoDecorators(entry.content).decorators.find(item => item.name === stage && item.argument.trim() === (index === undefined ? '' : String(index)));
-            return !!decorator || entry.comment.startsWith(prefix);
-        });
+        const position = `${stage}:${index ?? ''}`;
+        const matches = (entry: LorebookEntry) => {
+            if (entry.comment.startsWith(prefix)) return true;
+            if (!entry.content.startsWith('@@')) return false;
+            let cached = this.loaderDecorators.get(entry);
+            if (cached?.content !== entry.content) {
+                const positions = new Set(parseWorldInfoDecorators(entry.content).decorators.map(item => `${item.name}:${item.argument.trim()}`));
+                this.loaderDecorators.set(entry, cached = { content: entry.content, positions });
+            }
+            return cached.positions.has(position);
+        };
+        // A loader for one floor must not sort and filter the entire book at every
+        // other floor. Read membership and titles live in case a hook changed them.
+        if (!this.workingLorebooks.some(book => book.entries.some(matches))) return '';
+        const candidates = this.enabledEntries().filter(entry => matches(entry) && !initialEntry(entry)
+            && !entry.comment.includes('@INJECT') && !parseWorldInfoDecorators(entry.content).has('only_preload'));
         const selected = this.selectActivatedEntries(candidates.map(entry => this.legacyEntry(entry)), trigger, { vectorized: false });
         let output = '';
         for (const selectedEntry of selected) {
@@ -732,7 +744,7 @@ export class TemplateRuntime {
         const previous = this.currentMessageId;
         const previousSwipe = this.currentSwipeIndex;
         // Authors can retain nested variable references across template calls.
-        const cached = structuredClone(this.variables);
+        const cached = id !== previous ? structuredClone(this.variables) : undefined;
         this.currentMessageId = id;
         this.currentSwipeIndex = this.message(id)?.activeSwipeIndex;
         this.inheritMessageVariables();
@@ -741,7 +753,7 @@ export class TemplateRuntime {
         finally {
             this.currentMessageId = previous;
             this.currentSwipeIndex = previousSwipe;
-            if (id !== previous) {
+            if (cached) {
                 for (const key of Object.keys(this.variables)) delete this.variables[key];
                 Object.assign(this.variables, cached);
             }

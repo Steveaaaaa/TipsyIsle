@@ -36,12 +36,71 @@ fn staged_writes() -> &'static Mutex<HashMap<String, HashMap<String, String>>> {
     STAGED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// Keep both the uncompressed scratch buffer and the actual WebView reply bounded.
+const MAX_READ_BYTES: usize = 2 << 20;
+const MAX_REPLY_BYTES: usize = MAX_MESSAGE_CHARS as usize;
+
+fn read_page(connection: &Connection, keys: &[String], compress: bool) -> Result<String, String> {
+    let mut query = connection.prepare_cached(
+        "SELECT CASE WHEN octet_length(value) <= ?2 THEN value END FROM kv_store WHERE key=?1",
+    ).map_err(|e| e.to_string())?;
+    let mut fields = String::new();
+    let mut plain_end = (0, 0);
+    let mut consumed = 0;
+    let mut oversized = Vec::new();
+    // Leave room for the wrapper, count, and array of oversized keys.
+    let budget = if compress { MAX_READ_BYTES } else { MAX_REPLY_BYTES - 128 };
+    for key in keys {
+        let encoded = serde_json::to_string(key).map_err(|e| e.to_string())?;
+        let value: Option<Option<String>> = query.query_row(params![key, budget as i64], |r| r.get(0))
+            .optional().map_err(|e| e.to_string())?;
+        let large = value == Some(None);
+        let text = value.flatten();
+        let text = text.as_deref().unwrap_or("null");
+        let field_len = encoded.len() + 2 + text.len();
+        if consumed > 0 && (large || fields.len() + field_len > budget) { break; }
+        if consumed > 0 { fields.push(','); }
+        fields.push_str(&encoded);
+        fields.push(':');
+        fields.push_str(text);
+        consumed += 1;
+        if large { oversized.push(key); break; }
+        if fields.len() <= MAX_REPLY_BYTES - 128 { plain_end = (consumed, fields.len()); }
+    }
+    let packet = |fields: &str, count: usize, oversized: &[&String]| -> Result<String, String> {
+        let keys = serde_json::to_string(oversized).map_err(|e| e.to_string())?;
+        Ok(format!("{{\"values\":{{{fields}}},\"oversized\":{keys},\"consumed\":{count}}}"))
+    };
+    let out = packet(&fields, consumed, &oversized)?;
+    #[cfg(target_os = "android")]
+    if compress && out.len() >= 32768 {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
+        let bytes = encoder.finish().map_err(|e| e.to_string())?;
+        if bytes.len().div_ceil(3) * 4 + 11 <= MAX_REPLY_BYTES && bytes.len() * 2 < out.len() {
+            return Ok(format!("{{\"gzip\":\"{}\"}}", STANDARD.encode(bytes)));
+        }
+    }
+    if out.len() <= MAX_REPLY_BYTES { return Ok(out); }
+    // A poorly compressible page still crosses the bridge within its size limit.
+    if plain_end.0 > 0 { return packet(&fields[..plain_end.1], plain_end.0, &[]); }
+    let fallback = packet("", 1, &[&keys[0]])?;
+    if fallback.len() > MAX_REPLY_BYTES { return Err("存档键超过传输上限".into()); }
+    Ok(fallback)
+}
+
 #[tauri::command]
-pub async fn tipsy_kv_get(key: Option<String>, keys: Option<Vec<String>>, compress: Option<bool>, state: State<'_, KvState>) -> Result<tauri::ipc::Response, String> {
+pub async fn tipsy_kv_get(key: Option<String>, keys: Option<Vec<String>>, compress: Option<bool>, paged: Option<bool>, state: State<'_, KvState>) -> Result<tauri::ipc::Response, String> {
     let connection = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let connection = connection.lock().map_err(|e| e.to_string())?;
         if let Some(keys) = keys {
+            if paged == Some(true) {
+                return read_page(&connection, &keys, compress == Some(true)).map(tauri::ipc::Response::new);
+            }
             let mut length_statement = connection.prepare_cached("SELECT length(value) FROM kv_store WHERE key=?1").map_err(|e| e.to_string())?;
             let mut value_statement = connection.prepare_cached("SELECT value FROM kv_store WHERE key=?1").map_err(|e| e.to_string())?;
             let mut out = String::with_capacity(keys.len().saturating_mul(64).max(2));

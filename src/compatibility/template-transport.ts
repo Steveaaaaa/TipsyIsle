@@ -12,6 +12,26 @@ export const templateAssetFields = templateAssetGroups.flat();
 export type TemplateAssets = Pick<AssemblePromptInput, typeof templateAssetFields[number]>;
 
 type Message = AssemblePromptInput['messages'][number];
+type DisplayRow = CompatSnapshot['messages'][number];
+const projected = new WeakMap<Message, Message>();
+const promptByRow = new WeakMap<DisplayRow, Message>();
+
+export function projectPromptMessage(source: Message, content: string, share: boolean): Message {
+    const cached = share && projected.get(source);
+    if (cached && cached.content === content) return cached;
+    const { volumes, ledgerEntries, sceneArcs, branchBases, branchStates, nativePluginOpeningRoutes, nativePluginReplies, luminaDirections, nativeAttachments, ...node } = source;
+    const value = { ...node, content };
+    if (share) projected.set(source, value);
+    return value;
+}
+
+export function rememberPromptRow(row: DisplayRow, source: Message) {
+    // Imported nodes may have their own properties with these display-only names.
+    // The init packet overwrites them, so send the actual template input on demand.
+    if (!['routeCount', 'formatted', 'templatePending', 'streamStatus', 'streamPreview', 'componentTargets', 'variables'].some(key => Object.hasOwn(source, key))) {
+        promptByRow.set(row, source);
+    }
+}
 type MessageScopes = NonNullable<AssemblePromptInput['initialMessageVariables']>;
 export interface TemplateHistory {
     messages: Map<string, Message>;
@@ -26,8 +46,20 @@ export interface TemplateHistoryDelta {
 
 /** The init packet already carries the active message scopes. Retain their exact
  * identities for the first template request, independently of the live chat rows. */
-export function initialTemplateHistory(messages: CompatSnapshot['messages']): TemplateHistory {
-    return { messages: new Map(), variables: new Map(messages.map(node => [node.id, node.variables])) };
+export function initialTemplateHistory(messages: DisplayRow[], receiver = false): TemplateHistory {
+    const variables = new Map(messages.map(node => [node.id, node.variables]));
+    const history = new Map<string, Message>();
+    for (const row of messages) {
+        if (receiver) {
+            const { routeCount, formatted, templatePending, streamStatus, streamPreview, componentTargets, variables, ...node } = row;
+            history.set(node.id, templateMessage(node, true));
+        } else {
+            const source = promptByRow.get(row);
+            if (source) history.set(row.id, source);
+        }
+    }
+    // The template runtime and live author chat previously received separate clones.
+    return { messages: receiver ? structuredClone(history) : history, variables };
 }
 
 export function templateHistoryDelta(input: AssemblePromptInput, previous?: TemplateHistory): { history: TemplateHistoryDelta; next: TemplateHistory } {
@@ -60,11 +92,13 @@ export function applyTemplateHistory(history: TemplateHistoryDelta, previous?: T
  * swipe from the explicit message scope, falling back to its saved swipe only
  * when that scope is absent. */
 export function templateTaskMessages(input: AssemblePromptInput, messages = input.messages): AssemblePromptInput['messages'] {
-    return messages.map(node => {
-        const extra = compatibilityMessageExtra(node.extra);
-        const saved = extra?.swipeVariables as Record<number, unknown> | undefined;
-        if (!saved || !Object.hasOwn(input.initialMessageVariables ?? {}, node.id) || !Object.hasOwn(saved, node.activeSwipeIndex)) return { ...node, extra };
-        const { [node.activeSwipeIndex]: activeVariables, ...otherSwipes } = saved;
-        return { ...node, extra: { ...extra, swipeVariables: otherSwipes } };
-    });
+    return messages.map(node => templateMessage(node, Object.hasOwn(input.initialMessageVariables ?? {}, node.id)));
+}
+
+function templateMessage(node: Message, hasScope: boolean): Message {
+    const extra = compatibilityMessageExtra(node.extra);
+    const saved = extra?.swipeVariables as Record<number, unknown> | undefined;
+    if (!saved || !hasScope || !Object.hasOwn(saved, node.activeSwipeIndex)) return { ...node, extra };
+    const { [node.activeSwipeIndex]: activeVariables, ...otherSwipes } = saved;
+    return { ...node, extra: { ...extra, swipeVariables: otherSwipes } };
 }

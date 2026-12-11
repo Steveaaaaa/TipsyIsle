@@ -77,7 +77,7 @@ async function loadTestBundle() {
                 'export { assemblePromptPipeline } from "./src/pipeline/prompt-assembler.ts";',
                 'export { TemplateRuntime } from "./src/pipeline/template-runtime.ts";',
                 'export { messageExtra } from "./src/compatibility/chat-message-codec.ts";',
-                'export { templateTaskMessages, templateHistoryDelta, applyTemplateHistory, initialTemplateHistory } from "./src/compatibility/template-transport.ts";',
+                'export { templateTaskMessages, templateHistoryDelta, applyTemplateHistory, initialTemplateHistory, rememberPromptRow } from "./src/compatibility/template-transport.ts";',
                 'export { ResidentTemplateHost } from "./src/compatibility/template-host.ts";',
                 'export { ignoreUpdateVersion, releaseNotesView } from "./src/core/app-update.ts";',
                 'export { notificationStore } from "./src/store/notification-store.ts";',
@@ -210,6 +210,22 @@ test('historical prompt macros keep reading the latest role messages across cach
     assert.equal(updated, 'edited question');
 });
 
+test('template loaders follow current floor, title and decorator edits between calls', async t => {
+    const { mod, cleanup } = await loadTestBundle();
+    t.after(cleanup);
+    const first = { uid: 1, world: 'book', constant: true, order: 1, keys: [], secondaryKeys: [], comment: '[GENERATE:2:BEFORE]', content: 'first' };
+    const second = { ...first, uid: 2, order: 2, comment: '', content: '@@generate_before 2\nsecond' };
+    const runtime = new mod.TemplateRuntime({ character: {}, preset: {}, messages: [], lorebooks: [{ name: 'book', entries: [first, second] }], templateFeatures: { invert_enabled: false } });
+    const load = (stage, index) => runtime.loader(stage, index, '', '', async text => text);
+    assert.equal(await load('generate_before', 1), '');
+    assert.equal(await load('generate_before', 2), 'firstsecond');
+    first.comment = '[GENERATE:AFTER]';
+    second.content = '@@generate_after 3\nchanged';
+    assert.equal(await load('generate_before', 2), '');
+    assert.equal(await load('generate_after', 3), 'changed');
+    assert.equal(await load('generate_after', undefined), 'first');
+});
+
 test('compact preload sends the full author-visible history and preserves swipe writes and rollback', async t => {
     const { mod, cleanup } = await loadTestBundle();
     t.after(cleanup);
@@ -248,9 +264,11 @@ test('compact preload sends the full author-visible history and preserves swipe 
     assert.equal(before.result.messageSwipeVariableChanges.reply[1].alternative, false);
 
     const rows = input.messages.map(node => ({ ...node, variables: input.initialMessageVariables[node.id] ?? {} }));
+    rows.forEach((row, i) => mod.rememberPromptRow(row, input.messages[i]));
     const startup = mod.templateHistoryDelta(input, mod.initialTemplateHistory(rows));
+    assert.deepEqual(startup.history.messages.map(node => node.id), ['opening']);
     assert.deepEqual(startup.history.variables, {});
-    const initialized = mod.applyTemplateHistory(structuredClone(startup.history), mod.initialTemplateHistory(structuredClone(rows)));
+    const initialized = mod.applyTemplateHistory(structuredClone(startup.history), mod.initialTemplateHistory(structuredClone(rows), true));
     assert.deepEqual(await run({ ...input, messages: [...initialized.messages.values()], initialMessageVariables: Object.fromEntries(initialized.variables) }), before);
     assert.equal(initialized.variables.has('opening'), false);
     const edited = { ...input, initialMessageVariables: { reply: { profile: { level: 8 } } } };

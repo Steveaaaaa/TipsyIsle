@@ -133,8 +133,9 @@ export function evaluateMacros(rawText: string, ctx: MacroContext): string {
         token => token.toUpperCase() === '<USER>' ? ctx.userName : ctx.charName);
     if (!rawText.includes('{{')) return rawText;
     ctx.onRenderMacro?.();
-    const variables = ctx.variables ?? {};
-    const globals = ctx.globalVariables ?? {};
+    let variables: Record<string, unknown> | undefined, globals: Record<string, unknown> | undefined;
+    const chatVariables = () => variables ??= ctx.variables ?? {};
+    const globalVariables = () => globals ??= ctx.globalVariables ?? {};
     let budget = 20000;
     const render = (text: string, locals: Record<string, unknown> = {}, level = 0): string => {
         if (level > 64 || budget <= 0) return text;
@@ -150,7 +151,7 @@ export function evaluateMacros(rawText: string, ctx: MacroContext): string {
             if (value === 'false') return false;
             if (/^-?\d+(?:\.\d+)?$/.test(value)) return Number(value);
             if (/^(["']).*\1$/s.test(value)) return value.slice(1, -1);
-            return getPath(locals, value) ?? getPath(variables, value);
+            return getPath(locals, value) ?? getPath(chatVariables(), value);
         };
         const walk = (nodes: MacroNode[], scope: Record<string, unknown>): string => nodes.map((node) => {
             if (--budget < 0) return node.raw;
@@ -200,7 +201,7 @@ export function evaluateMacros(rawText: string, ctx: MacroContext): string {
             }
             if (/^(?:get|set|add|inc|dec)(?:global)?var$/.test(command)) {
                 const isGlobal = command.includes('global');
-                const root = isGlobal ? globals : variables;
+                const root = isGlobal ? globalVariables() : chatVariables();
                 const key = render(parts.shift() ?? '', scope, level + 1).trim();
                 if (!pathParts(key)) return node.raw;
                 if (command.startsWith('get')) return stringify(getPath(root, key));
@@ -227,7 +228,7 @@ export function evaluateMacros(rawText: string, ctx: MacroContext): string {
             ? `${n.raw}${source(n.children!)}${n.otherwise!.length ? `{{else}}${source(n.otherwise!)}` : ''}{{/${n.kind}}}` : n.raw).join('');
         return render(source(nodes), locals, level);
     };
-    return applyVariableMacros(render(rawText), { global: globals, chat: variables, message: variables, ...ctx.variableScopes });
+    return applyVariableMacros(render(rawText), () => ({ global: globalVariables(), chat: chatVariables(), message: chatVariables(), ...ctx.variableScopes }));
 }
 
 const compiledRegexes = new Map<string, RegExp>();

@@ -1,4 +1,5 @@
-import { routesAt, swipeId } from '../store/chat-tree';
+import { projectPromptMessage, rememberPromptRow } from './template-transport';
+import { routeCountAt, swipeId } from '../store/chat-tree';
 import { activePlugins, nativePluginStore } from '../plugins/native/catalog';
 import { connectionStore } from '../plugins/native/connections';
 import { openMessagePluginPicker } from '../plugins/native/PluginCommands';
@@ -183,7 +184,7 @@ export function workspaceCompatibilitySnapshot(timing?: CompatibilityProjectionT
         if (timing) timing.checked++;
         const content = routeContent(node, state.chatMetadata);
         const routeCount = projectionIsCurrent
-            ? projectedMessages![index].routeCount! : routesAt(state.messages, node.id).length;
+            ? projectedMessages![index].routeCount! : routeCountAt(state.messages, node.id);
         const depth = activeMessages.length - 1 - node.floor;
         const boundary = depthBoundaries.findIndex(value => value > depth);
         const dependencies = [routeCount,
@@ -199,7 +200,10 @@ export function workspaceCompatibilitySnapshot(timing?: CompatibilityProjectionT
             && (!old.macroSources || old.macroSources.every((value, i) => value === macroSources[i]))) {
             if (old.bookDependency) bookDependentFloors.add(index);
             if (old.macroSources) macroFloors.add(index);
-            if (old.value.variables !== variables) old.value = { ...old.value, variables };
+            if (old.value.variables !== variables) {
+                old.value = { ...old.value, variables };
+                rememberPromptRow(old.value, projectPromptMessage(node, content, true));
+            }
             return old.value;
         }
         if (timing) timing.refreshed++;
@@ -220,8 +224,9 @@ export function workspaceCompatibilitySnapshot(timing?: CompatibilityProjectionT
             old.macroSources = usesMacros ? macroSources : undefined;
             return old.value;
         }
-        const { volumes, ledgerEntries, sceneArcs, branchStates, branchBases, nativePluginReplies, nativePluginOpeningRoutes, luminaDirections, nativeAttachments, ...publicNode } = node;
+        const publicNode = projectPromptMessage(node, content, true);
         const value = { ...publicNode, extra: compatibilityMessageExtra(node.extra), content, routeCount, formatted, templatePending, streamPreview, streamStatus: streamPreview?.status, componentTargets, variables };
+        rememberPromptRow(value, publicNode);
         messageCache.set(node.id, { node, dependencies, bookDependency, macroSources: usesMacros ? macroSources : undefined, value });
         return value;
     };

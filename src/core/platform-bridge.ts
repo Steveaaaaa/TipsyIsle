@@ -1,6 +1,6 @@
 import { platformFetch } from './native-runtime';
 import { providerUsage, withStreamUsage } from './provider-usage.mjs';
-import { guardCounter, guardMessages, type ContextBudget } from '../pipeline/context-budget';
+import { prepareGuardCounter, guardMessages, type ContextBudget } from '../pipeline/context-budget';
 import { diagnosticErrorKind, diagnosticOperation, diagnosticTransport } from './diagnostics';
 import { geminiReplyAdapter, requestGeminiCompletion } from './gemini-completion';
 import { claudeReplyAdapter, requestClaudeCompletion } from './claude-completion';
@@ -148,13 +148,12 @@ export async function streamLlmCompletion(req: StreamCompletionRequest): Promise
     let stage = '选择请求方式', httpStatus: number | undefined, detail: string | undefined;
     try {
         if (req.contextBudget) {
-            const { prepareTokenCounter } = await import('../pipeline/token-counter');
-            const count = await prepareTokenCounter(req.model, req.contextBudget.tokenizer);
             const parameters = { ...req.parameters, ...req.includeBody };
             if (['messages','contents','input','model'].some(key => key in parameters)) throw new Error('自定义请求体不能覆盖已校验的模型或消息。');
-            const finalCount = guardCounter(req.model, req.contextBudget.tokenizer, count);
-            const first = guardMessages(req.messages, req.contextBudget, finalCount, defaultStreamUsage(req) ? {...req.parameters, stream_options:{include_usage:true}} : req.parameters);
-            const guarded = req.includeBody ? guardMessages(first.messages, req.contextBudget, finalCount, defaultStreamUsage(req) ? {...parameters, stream_options:{include_usage:true}} : parameters) : first;
+            const finalCount = await prepareGuardCounter(req.model, req.contextBudget.tokenizer);
+            const includeUsage = defaultStreamUsage(req);
+            const first = guardMessages(req.messages, req.contextBudget, finalCount, includeUsage ? {...req.parameters, stream_options:{include_usage:true}} : req.parameters);
+            const guarded = req.includeBody && Object.keys(req.includeBody).length ? guardMessages(first.messages, req.contextBudget, finalCount, includeUsage ? {...parameters, stream_options:{include_usage:true}} : parameters) : first;
             req.onRequestBudget?.(guarded.used,req.contextBudget.limit);
             req = { ...req, messages: guarded.messages };
         }
@@ -698,38 +697,47 @@ function readSnapshots<T extends Record<string, unknown>>(fallbacks: T): Promise
             const raw = globalThis.localStorage?.getItem(`${LS_PREFIX}${key}`);
             return raw ? JSON.parse(raw) : null;
         };
+        const native = flavor === 'tauri-native' && !!window.__TAURI_INTERNALS__?.invoke;
         const readMany = async (keys: string[]): Promise<Record<string, any>> => {
-            if (flavor === 'tauri-native' && window.__TAURI_INTERNALS__?.invoke) {
-                type Batch = { values: Record<string, any>; oversized: string[] };
-                const compress = typeof DecompressionStream === 'function' && /Android/i.test(navigator.userAgent);
-                const reply = await window.__TAURI_INTERNALS__.invoke<Batch | { gzip: string }>('tipsy_kv_get', { keys, compress });
-                let batch: Batch;
-                if ('gzip' in reply) {
-                    const text = atob(reply.gzip);
-                    const bytes = new Uint8Array(text.length);
-                    for (let i = 0; i < bytes.length; i++) bytes[i] = text.charCodeAt(i);
-                    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-                    batch = await new Response(stream).json();
-                } else batch = reply;
-                const { values, oversized } = batch;
-                for (const key of oversized) values[key] = await readNativeChunked(key);
+            if (native || flavor === 'local-gateway') {
+                type Batch = { values: Record<string, any>; oversized?: string[]; consumed?: number };
+                const values = Object.create(null);
+                for (let offset = 0; offset < keys.length;) {
+                    const remaining = keys.slice(offset);
+                    let batch: Batch;
+                    if (native) {
+                        const compress = typeof DecompressionStream === 'function' && /Android/i.test(navigator.userAgent);
+                        const reply = await window.__TAURI_INTERNALS__!.invoke<Batch | { gzip: string }>('tipsy_kv_get', { keys: remaining, compress, paged: true });
+                        if ('gzip' in reply) {
+                            const text = atob(reply.gzip);
+                            const bytes = new Uint8Array(text.length);
+                            for (let i = 0; i < bytes.length; i++) bytes[i] = text.charCodeAt(i);
+                            const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+                            batch = await new Response(stream).json();
+                        } else batch = reply;
+                    } else {
+                        const response = await fetch('/api/tipsy-isle/kv-batch', {
+                            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys: remaining, compress: true, paged: true }),
+                        });
+                        if (!response.ok) throw new Error(`批量读取资源失败 (${response.status})，请重启本地网关`);
+                        batch = await response.json();
+                    }
+                    const consumed = batch.consumed ?? remaining.length;
+                    if (!Number.isInteger(consumed) || consumed < 1 || consumed > remaining.length) throw new Error('存档读取进度无效');
+                    Object.assign(values, batch.values);
+                    for (const key of batch.oversized ?? []) values[key] = await readNativeChunked(key);
+                    offset += consumed;
+                }
                 return values;
-            }
-            if (flavor === 'local-gateway') {
-                const response = await fetch('/api/tipsy-isle/kv-batch', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys, compress: true }),
-                });
-                if (!response.ok) throw new Error(`批量读取资源失败 (${response.status})，请重启本地网关`);
-                return (await response.json()).values;
             }
             return Object.fromEntries(await Promise.all(keys.map(async key => [key, await read(key)])));
         };
         const parallelReads = flavor === 'local-gateway' || flavor === 'tauri-native' && /Android/i.test(navigator.userAgent) ? 3 : 1;
-        const roots = keys.length === 1 ? { [keys[0]]: await read(keys[0]) } : await readMany(keys);
+        const roots = keys.length === 1 && !native ? { [keys[0]]: await read(keys[0]) } : await readMany(keys);
         const result = { ...fallbacks };
         for (const key of keys as Array<keyof T & string>) {
             if (roots[key] != null) result[key] = await decodeSnapshot(roots[key], read, readMany, key, parallelReads,
-                flavor === 'local-gateway' || flavor === 'tauri-native' && !!window.__TAURI_INTERNALS__?.invoke);
+                native || flavor === 'local-gateway', native || flavor === 'local-gateway' ? 96 : 16);
         }
         return result;
     });

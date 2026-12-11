@@ -1,7 +1,7 @@
 import { copyTextToClipboard } from '../core/clipboard';
 import { openMessageEditor } from './MessageEditDialog';
 import { openStoryRoutes } from './StoryRoutes';
-import { routesAt } from '../store/chat-tree';
+import { routeCountAt } from '../store/chat-tree';
 import { workspaceStore, setStatusBanner } from '../store/workspace-store';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { extractHtmlSandboxBlocks } from '../pipeline/macro-regex-engine';
@@ -495,7 +495,7 @@ export function VirtualChatStream({
                     formatted={renderFormattedContent(node)}
                     streaming={freeChat ? undefined : getMessageStreamPreview(node)}
                     componentTargets={getMessageComponentTargets(node)}
-                    routeCount={freeChat || node.floor === 0 ? 0 : routesAt(allMessages, node.id).length}
+                    routeCount={freeChat || node.floor === 0 ? 0 : routeCountAt(allMessages, node.id)}
                     freeChat={freeChat}
                     isSoleMessage={messages.length === 1}
                     userName={userName}

@@ -823,6 +823,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
     trim();
     const kept = new Set(finalMessages.map(message => message.sourceId));
     const firstKept = historyIntact ? messages.find(node => kept.has(node.id)) : messages.find(node => node.floor === input.firstIncludedMessage);
+    const guardedMessages = finalMessages;
     if (memoryMessages.length && preset.rawData?.squash_system_messages) finalMessages = formatPresetMessages(finalMessages,
         { ...preset, rawData: { squash_system_messages: true } }, new Map(), userName, character.name);
     if (!input.mvuExtraAnalysis) {
@@ -835,7 +836,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         }
     }
     templates.injections.advance();
-    trim();
+    if (finalMessages !== guardedMessages) trim();
     if (historyTiming) historyTiming.budgetMs += performance.now() - finalBudgetAt;
     phaseEnd('historyTokenizeMs', guardAt);
     templates.regex.deactivate({ generate: true, basic: true });

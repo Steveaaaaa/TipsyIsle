@@ -20,7 +20,7 @@ const componentTargetsCache = new Map<string, { sources: unknown[]; targets: Arr
 export function getMessageComponentTargets(node: ChatMessageNode) {
     const state = workspaceStore.getState(), card = getActiveCharacter(state), preset = getActivePreset(state);
     const key = `${card.id}:${preset.id}:${node.role}`;
-    const sources = [card, preset, globalRegexes()];
+    const sources = [card.regexScripts, preset.regexScripts, globalRegexes()];
     const cached = componentTargetsCache.get(key);
     if (cached && sources.every((value, i) => cached.sources[i] === value)) return cached.targets;
     // Measurement targets do not control rendering; keep them stable as new floors arrive.
@@ -28,7 +28,11 @@ export function getMessageComponentTargets(node: ChatMessageNode) {
     const plan = createStreamPlan(rules, `${card.id}:${preset.id}`, state.userName, card.name, 'auto');
     const targets = [...plan.tags.values()].flatMap(info => info.selector ? [{ key: info.key, selector: info.selector }] : []);
     if (componentTargetsCache.size > 32) componentTargetsCache.delete(componentTargetsCache.keys().next().value!);
-    componentTargetsCache.set(key, { sources, targets }); return targets;
+    // A restored route may hold fresh copies of the same rules. Only the keys
+    // and selectors in this projection are sent with each historical message.
+    const value = cached && cached.targets.length === targets.length && targets.every((item, index) =>
+        item.key === cached.targets[index].key && item.selector === cached.targets[index].selector) ? cached.targets : targets;
+    componentTargetsCache.set(key, { sources, targets: value }); return value;
 }
 
 export function getMessageStreamPreview(node: ChatMessageNode) {

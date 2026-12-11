@@ -7,7 +7,7 @@ import { loadGallery, installGallery, galleryMarkup } from './gallery-runtime';
 import { StreamingView, mountAuthorLoading } from '../shell/streaming-view';
 import { preserveReadingAnchor, observeComponentSizes, rememberComponentSize } from '../shell/stream-layout';
 import { resolveReplyJumpMode, type ReplyJumpMode } from '../shell/reading-navigation';
-import type { SessionResources } from './session-resources';
+import { restoreSessionMessages, type SessionResources } from './session-resources';
 import './reading-host.css';
 import { applyReadingPresentation, type ReadingPresentation } from '../theme/reading-presentation';
 import _ from 'lodash';
@@ -285,6 +285,11 @@ function stopPipeline(error: Error) {
     pipelineJobs.clear();
 }
 let chat: any[] = [];
+function lastChatMessage(matches: (message: any) => boolean, end = chat.length) {
+    for (let index = Math.min(end, chat.length) - 1; index >= 0; index--) {
+        if (matches(chat[index])) return chat[index];
+    }
+}
 let metadata: any = { variables: {} };
 let metadataSaveTimer: ReturnType<typeof setTimeout> | undefined;
 let openingSession: string | undefined;
@@ -511,6 +516,7 @@ function releaseBookmarkAfterLayout() {
     bookmarkReleaseTimer = setTimeout(stopRestoringBookmark, 400);
 }
 function restoreReadingPosition() {
+    if (!followLatestLayout && !restoringBookmark && !bookmarkNeedsRestore) return;
     if (!showMessages || !readerActive || !window.innerHeight || !root.clientWidth) return;
     if (followLatestLayout) {
         const last = snapshot.messages.at(-1);
@@ -518,7 +524,6 @@ function restoreReadingPosition() {
         if (element?.isConnected) window.scrollBy({ top: element.getBoundingClientRect().bottom - window.innerHeight, behavior: 'instant' });
         return;
     }
-    if (!restoringBookmark && !bookmarkNeedsRestore) return;
     bookmarkNeedsRestore = false;
     let row = restoringBookmark && rows.get(restoringBookmark.messageId)?.element;
     if (!row || row.dataset.readingSwipe !== restoringBookmark?.swipeId) {
@@ -1012,7 +1017,7 @@ function getChatMessages(range: number | string = `0-${chat.length - 1}`, option
     }
     return result;
 }
-function applySnapshot(next: CompatSnapshot) {
+function applySnapshot(next: CompatSnapshot, updatedRows?: CompatSnapshot['messages']) {
     if (snapshot && next.session !== snapshot.session && !switchingSession) return;
     if (snapshot && next.revision < snapshot.revision) return;
     const previous = snapshot;
@@ -1040,7 +1045,8 @@ function applySnapshot(next: CompatSnapshot) {
         pendingVariableWrites.clear();
     }
     snapshot = next;
-    syncNativePresetState(next);
+    if (metadataReset || previous.assetCatalog.presets !== next.assetCatalog.presets || previous.assetCatalog.loadedPresetName !== next.assetCatalog.loadedPresetName
+        || previous.assetCatalog.inUseNativePreset !== next.assetCatalog.inUseNativePreset) syncNativePresetState(next);
     composerSendProxy.disabled = next.generating;
     if (!previous || previous.extensionVariables !== next.extensionVariables) {
         const settings = hostExtensionSettings(next);
@@ -1065,6 +1071,7 @@ function applySnapshot(next: CompatSnapshot) {
     next.messages.forEach((node, index) => {
         let target = chat[index];
         const old = !metadataReset && previous?.messages[index]?.id === node.id ? previous.messages[index] : undefined;
+        if (old === node && target?._id === node.id && previous.chatMetadata === next.chatMetadata) return;
         const hidden = hostMessageHidden(node, next.chatMetadata);
         if (old === node && target?._id === node.id && hidden === hostMessageHidden(node, previous.chatMetadata) &&
             _.isEqual(routeMessages(next.chatMetadata)?.[routeMessageKey(node)], routeMessages(previous.chatMetadata)?.[routeMessageKey(node)])) return;
@@ -1113,9 +1120,15 @@ function applySnapshot(next: CompatSnapshot) {
             previous.userName !== next.userName || previous.assetCatalog.characters !== next.assetCatalog.characters ||
             previous.personas !== next.personas || previous.activePersonaId !== next.activePersonaId ||
             previous.helperRenderDepth !== next.helperRenderDepth;
-        if (presentationChanged || previous?.messages !== next.messages) renderMessages(presentationChanged ? undefined : previous);
-        if (previous?.generating !== next.generating || previous?.nativeMessageMenu !== next.nativeMessageMenu || previous?.messages.at(-1)?.id !== next.messages.at(-1)?.id) {
+        if (presentationChanged || previous?.messages !== next.messages) renderMessages(presentationChanged ? undefined : previous, updatedRows);
+        if (previous?.generating !== next.generating || previous?.nativeMessageMenu !== next.nativeMessageMenu) {
             for (const row of rows.values()) messageActionUpdates.get(row.element)?.();
+            scheduleReadingPosition();
+        } else if (previous?.messages.at(-1)?.id !== next.messages.at(-1)?.id) {
+            for (const node of [previous?.messages.at(-1), next.messages.at(-1)]) {
+                const row = node && rows.get(node.id);
+                if (row) messageActionUpdates.get(row.element)?.();
+            }
             scheduleReadingPosition();
         }
     }
@@ -1123,13 +1136,21 @@ function applySnapshot(next: CompatSnapshot) {
 function applyDelta(delta?: CompatSnapshotDelta) {
     if (!delta || !snapshot || delta.session !== snapshot.session && !switchingSession || delta.revision < snapshot.revision) return;
     let nextMessages = snapshot.messages;
+    let updatedRows: CompatSnapshot['messages'] | undefined;
     if (delta.order && (delta.messages.length || delta.order.length !== nextMessages.length || delta.order.some((id, index) => id !== nextMessages[index]?.id))) {
         const messages = new Map(nextMessages.map(m => [m.id, m]));
         delta.messages.forEach(m => messages.set(m.id, m));
         nextMessages = delta.order.map(id => messages.get(id)!);
+    } else if (!delta.order && delta.messages.length) {
+        nextMessages = nextMessages.slice();
+        for (const row of delta.messages) {
+            if (nextMessages[row.floor]?.id !== row.id) throw new Error('兼容页楼层顺序与宿主不一致');
+            nextMessages[row.floor] = row;
+        }
+        updatedRows = delta.messages;
     }
     applySnapshot({ ...snapshot, ...delta, chatMetadata: delta.chatMetadata === null ? undefined : delta.chatMetadata ?? snapshot.chatMetadata, scopes: { ...snapshot.scopes, ...delta.scopes },
-        assetCatalog: { ...snapshot.assetCatalog, ...delta.assetCatalog }, worldbooks: delta.worldbooks ?? snapshot.worldbooks, messages: nextMessages });
+        assetCatalog: { ...snapshot.assetCatalog, ...delta.assetCatalog }, worldbooks: delta.worldbooks ?? snapshot.worldbooks, messages: nextMessages }, updatedRows);
 }
 function saveChatMetadata(withMetadata?: Record<string, unknown>, explicitSave = false) {
     clearTimeout(metadataSaveTimer); metadataSaveTimer = undefined;
@@ -1613,8 +1634,8 @@ const helper: Record<string, any> = {
         ...(() => { const raw = snapshot.assetCatalog.characters.find(card => card.id === snapshot.character.id)?.raw as any; const card = raw?.data ?? raw ?? {};
             return { characterDescription: card.description, characterPersonality: card.personality, scenario: card.scenario, characterPrompt: card.system_prompt,
                 characterJailbreak: card.post_history_instructions, examples: card.mes_example, personaDescription: snapshot.personas.find(persona => persona.avatar_id === snapshot.activePersonaId)?.description }; })(),
-        lastMessageId: chat.length - 1, lastMessage: chat.at(-1)?.mes, lastUserMessage: [...chat].reverse().find(message => message.is_user)?.mes,
-        lastCharMessage: [...chat].reverse().find(message => !message.is_user && !message.is_system)?.mes,
+        lastMessageId: chat.length - 1, lastMessage: chat.at(-1)?.mes, lastUserMessage: lastChatMessage(message => message.is_user)?.mes,
+        lastCharMessage: lastChatMessage(message => !message.is_user && !message.is_system)?.mes,
         variables: metadata.variables, globalVariables: snapshot.scopes.global,
         variableScopes: { ...snapshot.scopes, chat: metadata.variables, message: chat.at(-1)?.variables?.[chat.at(-1)?.swipe_id] ?? {} } })),
     errorCatched: (fn: (...args: any[]) => any) => (...args: any[]) => {
@@ -2247,7 +2268,7 @@ async function initializeMvuSession(): Promise<void> {
     if (snapshot.mvuSettings.notifyInitialized) notify('MVU 变量初始化完成。', 'success');
 }
 function currentVariables(): Record<string, any> {
-    const latest = [...chat].reverse().find(m => m.variables?.[m.swipe_id]?.stat_data);
+    const latest = lastChatMessage(m => m.variables?.[m.swipe_id]?.stat_data);
     return structuredClone(latest?.variables[latest.swipe_id] ?? metadata.variables);
 }
 async function settle(text: string, before: Record<string, any>, emitEnded: boolean, parseOnly = false,
@@ -2287,8 +2308,8 @@ async function settle(text: string, before: Record<string, any>, emitEnded: bool
         const macroGlobals = structuredClone(snapshot.scopes.global);
         const macroChat = structuredClone(metadata.variables);
         const processedText = evaluateMacros(text, { userName: snapshot.userName, charName: snapshot.character.name,
-            lastMessage: chat.at(-1)?.mes, lastUserMessage: [...chat].reverse().find(message => message.is_user)?.mes,
-            lastCharMessage: [...chat].reverse().find(message => !message.is_user)?.mes,
+            lastMessage: chat.at(-1)?.mes, lastUserMessage: lastChatMessage(message => message.is_user)?.mes,
+            lastCharMessage: lastChatMessage(message => !message.is_user)?.mes,
             variables: macroChat, globalVariables: macroGlobals,
             variableScopes: { ...snapshot.scopes, chat: macroChat, message: next, global: macroGlobals },
             onSetVariable: () => replaceVariables(macroChat, { type: 'chat' }),
@@ -2373,7 +2394,7 @@ async function measureSettlement<T>(sent: boolean, run: () => Promise<T>) {
 async function settleSentMessage(floor: number): Promise<void> {
     const message = chat[floor];
     if (!message || message.is_system || message.role !== 'user') return;
-    const previous = chat.slice(0, floor).reverse().find(item => item.variables?.[item.swipe_id]?.stat_data);
+    const previous = lastChatMessage(item => item.variables?.[item.swipe_id]?.stat_data, floor);
     const source = previous?.variables[previous.swipe_id] ?? metadata.variables;
     if (!source.stat_data) return;
     const expected = { session: snapshot.session, id: message._id, swipe: message.swipe_id, content: message.mes };
@@ -2387,7 +2408,7 @@ async function settleExtensionMessage(floor: number): Promise<void> {
     const message = chat[floor];
     if (!message || message.is_system || message.is_user || floor === 0 || message.mes.length < 5) return;
     if (!snapshot.mvuSettings.sendasAssistant && message.name !== snapshot.character.name) return;
-    const previous = chat.slice(0, floor).reverse().find(item => item.variables?.[item.swipe_id]?.stat_data);
+    const previous = lastChatMessage(item => item.variables?.[item.swipe_id]?.stat_data, floor);
     const before = { ...structuredClone(message.variables[message.swipe_id] ?? {}), ...structuredClone(previous?.variables[previous.swipe_id] ?? metadata.variables) };
     if (!before.stat_data) return;
     const expected = { session: snapshot.session, id: message._id, swipe: message.swipe_id, content: message.mes };
@@ -2860,23 +2881,34 @@ function publishFrameSize(id: string, height: number) {
         scheduleReadingPosition();
     });
 }
-function renderMessages(previous?: CompatSnapshot) {
+function renderMessages(previous?: CompatSnapshot, updatedRows?: CompatSnapshot['messages']) {
     if (!showMessages) return;
     const restoreAnchors: Array<() => void> = [];
     const characterAvatar = snapshot.assetCatalog.characters.find(card => card.id === snapshot.character.id)?.image;
     const userAvatar = snapshot.personas.find(item => item.avatar_id === snapshot.activePersonaId)?.image;
     const messages = snapshot.messages;
     const prior = previous?.messages;
-    const samePrefix = !!prior && rows.size === prior.length && prior.length <= messages.length && prior.every((node, index) => node.id === messages[index].id);
+    // A role change can alter the retry action of later rows. Reconcile the full
+    // sequence in that case, and whenever the host sent a new order.
+    const stable = prior && updatedRows && rows.size === prior.length && updatedRows.every(node => {
+        const old = prior[node.floor];
+        return old?.id === node.id && old.floor === node.floor && old.role === node.role && rows.has(node.id);
+    });
+    const samePrefix = stable || !!prior && rows.size === prior.length && prior.length <= messages.length && prior.every((node, index) => node.id === messages[index].id);
     if (!samePrefix) {
         const activeIds = new Set(messages.map(message => message.id));
         for (const [id, row] of rows) {
             if (!activeIds.has(id)) { disposeRow(row.element); rows.delete(id); }
         }
     }
+    const initialRows = !rows.size && messages.length ? document.createDocumentFragment() : undefined;
+    const portraits = new Map<string, HTMLImageElement>();
+    let menuIcon: Element | undefined;
     let canRetry = false;
-    for (const [index, node] of messages.entries()) {
-        if (node.role === 'assistant') canRetry = node.floor > 0;
+    for (const [position, node] of (stable ? updatedRows! : messages).entries()) {
+        const index = stable ? node.floor : position;
+        if (stable) canRetry = rows.get(node.id)!.element.hasAttribute('data-can-retry');
+        else if (node.role === 'assistant') canRetry = node.floor > 0;
         const oldNode = samePrefix ? prior[index] : undefined;
         const oldRow = rows.get(node.id);
         if (oldRow && oldNode !== node) {
@@ -2894,7 +2926,6 @@ function renderMessages(previous?: CompatSnapshot) {
         const old = oldRow;
         if (old && node.streamPreview && streamViews.has(old.element) && old.swipe === node.activeSwipeIndex && old.avatar === avatar) {
             streamViews.get(old.element)!.update(node.streamPreview, true);
-            syncRowMetrics(old.element, node);
             old.content = content; old.identity = identity; old.incomplete = incomplete;
             continue;
         }
@@ -2905,7 +2936,12 @@ function renderMessages(previous?: CompatSnapshot) {
             const speaker = document.createElement('div'); speaker.className = 'compat-message-identity';
             const portrait = document.createElement('span'); portrait.className = 'compat-message-avatar'; portrait.setAttribute('aria-hidden', 'true'); portrait.textContent = speakerName.slice(0, 1);
             if (avatar && avatar !== 'default.png') {
-                const image = document.createElement('img'); image.src = avatar; image.alt = '';
+                const cached = portraits.get(avatar);
+                const image = cached ? cached.cloneNode(false) as HTMLImageElement : document.createElement('img');
+                if (!cached) {
+                    image.src = avatar; image.alt = '';
+                    if (avatar.length >= 4096 && avatar.startsWith('data:image/')) portraits.set(avatar, image);
+                }
                 image.onerror = () => image.remove(); portrait.append(image);
             }
             const name = document.createElement('strong'); name.textContent = speakerName;
@@ -2915,7 +2951,11 @@ function renderMessages(previous?: CompatSnapshot) {
             const swipes = document.createElement('div'); swipes.className = 'compat-message-swipes';
             const menu = document.createElement('details'); menu.className = 'compat-message-menu';
             const toggle = document.createElement('summary'); toggle.setAttribute('aria-label', `${speakerName} 第 ${node.floor} 层消息操作`); toggle.title = '消息操作';
-            toggle.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>';
+            if (menuIcon) toggle.append(menuIcon.cloneNode(true));
+            else {
+                toggle.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>';
+                menuIcon = toggle.firstElementChild!;
+            }
             const actions = document.createElement('div'); actions.className = 'compat-message-actions'; actions.setAttribute('role', 'group'); actions.setAttribute('aria-label', '消息操作');
             const actionUpdates: Array<() => void> = [];
             messageActionUpdates.set(targetEl, () => actionUpdates.forEach(update => update()));
@@ -2985,7 +3025,7 @@ function renderMessages(previous?: CompatSnapshot) {
                     if (restore) restoreAnchors.push(restore);
                 }
             }
-            syncRowMetrics(old.element, node);
+            if (oldNode === node) syncRowMetrics(old.element, node);
             old.content = content; old.identity = identity; old.incomplete = incomplete; old.avatar = avatar;
             continue;
         }
@@ -3014,12 +3054,14 @@ function renderMessages(previous?: CompatSnapshot) {
             reconcileMessageBody(body, node, content, incomplete, messages.length);
         }
         element.append(body); syncRowMetrics(element, node); rows.set(node.id, { element, content, swipe: node.activeSwipeIndex, incomplete, identity, avatar });
-        if (samePrefix) root.insertBefore(element, nextSibling);
+        if (initialRows) initialRows.append(element);
+        else if (samePrefix) root.insertBefore(element, nextSibling);
     }
     // Re-appending an existing iframe's ancestor reloads its document. Unchanged
     // snapshots must leave interactive messages and their author scripts mounted.
     let cursor = root.firstElementChild;
-    for (const node of samePrefix ? [] : messages) {
+    if (initialRows) root.insertBefore(initialRows, samePrefix ? null : cursor);
+    for (const node of samePrefix || initialRows ? [] : messages) {
         const element = rows.get(node.id)!.element;
         if (element === cursor) cursor = cursor.nextElementSibling;
         else root.insertBefore(element, cursor);
@@ -3613,7 +3655,8 @@ window.addEventListener('message', event => {
     }
     if (data.kind === 'compat:init' && data.token === token) {
         outer.postMessage({ kind: 'compat:init-received', token }, '*');
-        transportedTemplateHistory = initialTemplateHistory(data.snapshot.messages);
+        if (data.messageTextCopies) restoreSessionMessages(data.snapshot.messages, data.messageTextCopies);
+        transportedTemplateHistory = initialTemplateHistory(data.snapshot.messages, true);
         Object.assign(retainedResources, data.resources);
         // postMessage already cloned changed catalogs. Unchanged catalogs stay
         // resident; switching chats must not copy every imported card again.

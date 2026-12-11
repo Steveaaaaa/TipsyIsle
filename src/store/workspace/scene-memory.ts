@@ -64,6 +64,8 @@ function resolveScenePath(state: ReturnType<typeof workspaceStore.getState>) {
 
 let workingCacheInputs: unknown[] = [];
 let workingCache = new WeakMap<ChatMessageNode,{depth:number; tokens:number}>();
+// A changed budget or head does not change the archival text of an immutable row.
+const backlogCosts = new WeakMap<(text: string) => number, WeakMap<ChatMessageNode, number>>();
 function workingHistoryCost(working: ChatMessageNode[], state: ReturnType<typeof workspaceStore.getState>, settings: Record<string,unknown>, count: (text:string)=>number) {
     const card = getActiveCharacter(state), preset = getActivePreset(state), global = globalRegexes();
     const policy = historyPolicy(settings,card.id), rules = orderedRegexScripts(global,preset.regexScripts,card.regexScripts);
@@ -77,9 +79,11 @@ function workingHistoryCost(working: ChatMessageNode[], state: ReturnType<typeof
         const dynamic = dynamicRules || /\{\{|<(?:user|char|bot|group|charifnotgroup)>/i.test(node.content);
         if (!dynamic && cached?.depth === key) return sum + cached.tokens;
         const scope = {presetId:preset.id,characterId:card.id,chatId:state.activeChatId,messageId:node.id};
+        let variables: Record<string, unknown> | undefined, globals: Record<string, unknown> | undefined;
         const context = {userName:state.userName,charName:card.name,modelName:String(settings['api.model'] ?? ''),chatId:state.activeChatId,
             lastMessage:working.at(-1)?.content,lastMessageId:working.at(-1)?.floor,
-            variables:dynamic ? resolveMergedVariables(scope) : {},globalVariables:dynamic ? structuredClone(getScopedVariables('global')) : {}};
+            get variables() { return variables ??= dynamic ? resolveMergedVariables(scope) : {}; },
+            get globalVariables() { return globals ??= dynamic ? getScopedVariables('global') : {}; }};
         const source = dynamic ? node.content.split(/(<%[\s\S]*?%>)/g).map(part=>part.startsWith('<%') ? part : evaluateMacros(part,context)).join('') : node.content;
         const text = workingHistoryText(applySendingRegex(source,rules,node.role,depth,context),depth,policy);
         const tokens = count(text) + 8;
@@ -101,7 +105,14 @@ export async function sceneWaterLevel() {
     const last = arcs.at(-1), working = nodes.filter(node => node.floor >= (last?.time.toFloor ?? 0));
     const ledger = ledgerMessages(facts, count);
     const chaptersCost = settings['memory.profile'] ? loose.reduce((sum, arc) => sum + count(arcMessage(arc)) + 8, 0) + volumes.reduce((sum, volume) => sum + count(volumeMessage(volume)) + 8, 0) : 0;
-    const backlog = working.reduce((sum, node) => sum + count(archiveText(node)) + 8, 0);
+    let costs = backlogCosts.get(count);
+    if (!costs) { costs = new WeakMap(); backlogCosts.set(count, costs); }
+    let backlog = 0;
+    for (const node of working) {
+        let cost = costs.get(node);
+        if (cost === undefined) { cost = count(archiveText(node)) + 8; costs.set(node, cost); }
+        backlog += cost;
+    }
     const workingTokens = workingHistoryCost(working,state,settings,count);
     const used = workingTokens + chaptersCost + ledger.tokens;
     const request = lastRequest?.branchId === branchId && lastRequest.epoch === state.branchEpoch && nodes.some(node=>node.id===lastRequest!.head && swipeId(node)===lastRequest!.swipe) ? lastRequest : undefined;

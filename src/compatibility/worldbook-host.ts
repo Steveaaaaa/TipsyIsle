@@ -218,15 +218,17 @@ async function executeWorldbookRequest(method: string, params: Record<string, an
         if (params.version !== current.version) throw new Error('世界书已被其他操作修改，请重新读取后更新');
         if (Array.isArray(params.changes) && params.changes.length === 0) return { version: current.version, changes: [] };
         const entries = [...current.entries];
+        const edited = new Set<number>();
         for (const change of params.changes) {
             if (!Number.isInteger(change.index) || !entries[change.index] || entries[change.index].uid !== change.uid) throw new Error('世界书更新条目不匹配');
             const entry = { ...entries[change.index], ...change.fields };
             for (const key of change.removed) delete entry[key];
             entries[change.index] = entry;
+            edited.add(change.index);
         }
         const begin = performance.now();
         let saveMs = 0, publishMs = 0, prepareMs = 0;
-        if (!_.isEqual(entries, current.entries)) {
+        if ([...edited].some(index => !_.isEqual(entries[index], current.entries[index]))) {
             const updated = fromHelperWorldbookEntries(book, entries, current.entries);
             const publishAt = performance.now(); prepareMs = publishAt - begin;
             writeHelperWorldbook(updated);

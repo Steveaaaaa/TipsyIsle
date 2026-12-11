@@ -36,6 +36,7 @@ function parseInitial(text: string, label: string): Record<string, any> {
  * entries inside one book deep-merge with replacement (not merging) of arrays. */
 export function loadMvuInitialVariables(variables: Record<string, any>, books: InitialVariableBook[], substitute: (text: string) => string = text => text): boolean {
     const source = variables.initialized_lorebooks;
+    if (!Array.isArray(source) && books.every(book => _.isPlainObject(source) && Object.hasOwn(source, book.name))) return false;
     const initialized: Record<string, any[]> = Array.isArray(source) ? Object.fromEntries(source.map(name => [String(name), []]))
         : _.isPlainObject(source) ? structuredClone(source) : {};
     let next = structuredClone(variables);

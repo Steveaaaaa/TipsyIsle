@@ -1,5 +1,6 @@
 import { listChatArchives, loadChatArchive, saveChatArchive, deleteChatArchives, updateChatArchive, summarizeChat, freeChatName, type ArchivedChat, type ChatSessionKind, type FreeChatDetails } from '../chat-archives';
 import { batchReactiveUpdates, cloneStateValue, withoutStoreNotifications } from '../reactive-store';
+import { current, isDraft } from 'immer';
 import { normalizeChatPayload } from '../../pipeline/normalizer';
 import { emptyStory } from '../../core/empty-workspace';
 import { removeStarterContinuation } from '../../core/retired-starter-content';
@@ -289,6 +290,7 @@ export function restoreChatExtensions(extension: ReturnType<typeof scopedVariabl
         }
         return;
     }
+    const existing = isDraft(extension) ? current(extension) : extension;
     for (const key of new Set([...SYNC_EXTENSIONS, ...previousKeys ?? [], ...continuation.extensionKeys ?? []])) {
         if (key === 'tavern_helper') {
             const scripts = extension[key]?.scripts;
@@ -296,7 +298,9 @@ export function restoreChatExtensions(extension: ReturnType<typeof scopedVariabl
             if (Array.isArray(scripts)) extension[key] = { ...structuredClone(settings), scripts };
             else if (Object.keys(settings).length) extension[key] = structuredClone(settings);
             else delete extension[key];
-        } else if (key in continuation.extensions) extension[key] = structuredClone(continuation.extensions[key]);
+        } else if (key in continuation.extensions) {
+            if (!Object.hasOwn(existing, key) || existing[key] !== continuation.extensions[key]) extension[key] = structuredClone(continuation.extensions[key]);
+        }
         else delete extension[key];
     }
 }

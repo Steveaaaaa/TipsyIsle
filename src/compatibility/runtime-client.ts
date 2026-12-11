@@ -1,7 +1,7 @@
 import { showNotification } from '../store/notification-store';
 import { compatibilityOrigin } from '../core/native-runtime';
 import { compatibilityDiagnosticStates, diagnosticLabel, diagnosticOperation, recordDiagnostic } from '../core/diagnostics';
-import { sessionResources, sessionSnapshot, type SessionResources } from './session-resources';
+import { packSessionMessages, sessionResources, sessionSnapshot, type SessionResources } from './session-resources';
 import type { CompatibilityHost, CompatibilityLoadReport, CompatibilityScriptButton, CompatSnapshot, CompatSnapshotDelta, CompatibilityDeltaTiming, CompatibilityPromptDispatchTiming, CompatibilitySnapshotTiming, RuntimeResult } from './contracts';
 import { initialTemplateHistory, templateAssetFields, templateAssetGroups, templateHistoryDelta, type TemplateAssets, type TemplateHistory, type TemplateHistoryDelta } from './template-transport';
 import type { AssemblePromptInput } from '../pipeline/prompt-assembler';
@@ -78,7 +78,10 @@ function deltaSnapshot(forceVariables = false, next = host!.snapshot()): CompatS
     const previous = lastSnapshot;
     lastSnapshot = next;
     let order: string[] | undefined;
-    if (forceVariables || previous?.messages !== next.messages) {
+    const stableOrder = previous && previous.session === next.session && previous.branchEpoch === next.branchEpoch
+        && (previous.messages === next.messages || previous.messages.length === next.messages.length
+            && next.messages.every((row, index) => row.id === previous.messages[index].id && row.floor === index));
+    if (forceVariables || !stableOrder) {
         order = messageOrders.get(next.messages);
         if (!order) {
             order = next.messages.map(message => message.id);
@@ -88,8 +91,11 @@ function deltaSnapshot(forceVariables = false, next = host!.snapshot()): CompatS
     let messages: CompatSnapshot['messages'] = [];
     if (forceVariables) messages = next.messages;
     else if (previous?.messages !== next.messages) {
-        const previousMessages = new Set(previous?.messages);
-        messages = next.messages.filter(message => !previousMessages.has(message));
+        if (stableOrder) messages = next.messages.filter((message, index) => previous.messages[index] !== message);
+        else {
+            const previousMessages = new Set(previous?.messages);
+            messages = next.messages.filter(message => !previousMessages.has(message));
+        }
     }
     return { session: next.session, revision: next.revision, character: next.character, userName: next.userName,
         generating: next.generating, branchEpoch: next.branchEpoch, routeId: next.routeId, routeReplacing: next.routeReplacing,
@@ -108,10 +114,11 @@ function deltaSnapshot(forceVariables = false, next = host!.snapshot()): CompatS
         ...(previous?.worldbookBindings === next.worldbookBindings ? {} : { worldbookBindings: next.worldbookBindings }),
         ...(previous?.worldinfoSettings === next.worldinfoSettings ? {} : { worldinfoSettings: next.worldinfoSettings }),
         ...(previous?.regexCatalog === next.regexCatalog ? {} : { regexCatalog: next.regexCatalog }),
-        ...(previous?.assetCatalog === next.assetCatalog ? {} : { assetCatalog: {
+        ...(previous?.assetCatalog === next.assetCatalog && !forceVariables ? {} : { assetCatalog: {
             ...(previous?.assetCatalog.characters === next.assetCatalog.characters ? {} : { characters: next.assetCatalog.characters }),
             ...(previous?.assetCatalog.presets === next.assetCatalog.presets ? {} : { presets: next.assetCatalog.presets }),
             ...(previous?.assetCatalog.inUsePreset === next.assetCatalog.inUsePreset ? {} : { inUsePreset: next.assetCatalog.inUsePreset }),
+            ...(forceVariables || previous?.assetCatalog.inUseNativePreset !== next.assetCatalog.inUseNativePreset ? { inUseNativePreset: next.assetCatalog.inUseNativePreset } : {}),
             loadedPresetName: next.assetCatalog.loadedPresetName,
         } }),
         ...(previous?.scriptTrees === next.scriptTrees ? {} : { scriptTrees: next.scriptTrees }),
@@ -232,7 +239,9 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
             const cached = documentResources.get(win);
             const previous = cached && cached.documentId === data.documentId ? cached.resources : undefined;
             const changed = Object.fromEntries(Object.entries(resources).filter(([key, value]) => !previous || previous[key as keyof SessionResources] !== value));
-            const packet = { kind: 'compat:init', token: endpoint.token, snapshot: sessionSnapshot(lastSnapshot), resources: changed,
+            const snapshot = sessionSnapshot(lastSnapshot);
+            const { rows, copies } = packSessionMessages(snapshot.messages);
+            const packet = { kind: 'compat:init', token: endpoint.token, snapshot: { ...snapshot, messages: rows }, messageTextCopies: copies, resources: changed,
                 scripts: host.scripts(), readingBookmark: readReadingBookmark(session) };
             const sendAt = performance.now();
             win.postMessage(packet, compatibilityOrigin);

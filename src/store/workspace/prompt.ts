@@ -10,7 +10,7 @@ import { getSchemaValues, schemaRegistryStore } from '../../registry/schema-regi
 import { DEFAULT_RESPONSE_TOKENS } from '../../core/generation-defaults';
 import { scopedVariableStore, resolveMergedVariables, getScopedVariables } from '../scoped-variable-store';
 import { CompatibilityConnectionChangedError } from '../../compatibility/runtime-client';
-import { templateAssetFields, type TemplateAssets } from '../../compatibility/template-transport';
+import { projectPromptMessage, templateAssetFields, type TemplateAssets } from '../../compatibility/template-transport';
 import type { PromptInjection } from '../../compatibility/contracts';
 import { readExtensionVariables } from '../../compatibility/extension-variables';
 import type { AssembledPromptResult, NormalizedCharacterCard } from '../../types';
@@ -90,8 +90,6 @@ let promptCatalogSource: NormalizedCharacterCard[] | undefined;
 
 let promptCatalog: NormalizedCharacterCard[] = [];
 
-const promptMessages = new WeakMap<WorkspaceState['messages'][number], WorkspaceState['messages'][number]>();
-
 let preparationSources: unknown[] = [];
 
 let cachedPreparationKey = '';
@@ -149,15 +147,7 @@ export function createPromptAssemblyInput(injections: PromptInjection[] = [], cl
         characterWorldbooks: binding,
         worldbookGroups: getWorldbookGroups(state),
         sceneMemory: memory && { branchId: memory.branchId, arcs: schemaValues['memory.profile'] ? memory.loose.map(({factChanges, ...arc}) => arc) : [], volumes: schemaValues['memory.profile'] ? memory.volumes : [], facts: memory.facts },
-        messages: path.map(source => {
-            const content = routeContent(source, state.chatMetadata);
-            const cached = clone === 'share-assets' ? promptMessages.get(source) : undefined;
-            if (cached?.content === content) return cached;
-            const { volumes, ledgerEntries, sceneArcs, branchBases, branchStates, nativePluginOpeningRoutes, nativePluginReplies, luminaDirections, nativeAttachments, ...node } = source;
-            const projected = { ...node, content };
-            if (clone === 'share-assets') promptMessages.set(source, projected);
-            return projected;
-        }),
+        messages: path.map(source => projectPromptMessage(source, routeContent(source, state.chatMetadata), clone === 'share-assets')),
         chatMetadata: state.chatMetadata?.[hostHiddenKey] ? { [hostHiddenKey]: state.chatMetadata[hostHiddenKey] } : undefined,
         userName: state.userName,
         persona: getActivePersona(state),

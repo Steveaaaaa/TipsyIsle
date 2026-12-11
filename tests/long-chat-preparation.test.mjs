@@ -6,6 +6,36 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
+test('initial history transport restores exact active and inactive swipe values before author access', async () => {
+    const compiled = await build({ entryPoints: ['src/compatibility/session-resources.ts'], bundle: true, platform: 'node', format: 'esm', write: false });
+    const { packSessionMessages, restoreSessionMessages } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].contents).toString('base64')}`);
+    const content = '消息🌏'.repeat(80);
+    const rows = [
+        { content, formatted: content, activeSwipeIndex: 1, swipes: ['other', { content, reasoning: 'detail' }] },
+        { content, formatted: 'different', activeSwipeIndex: 0, swipes: [content] },
+        { content, formatted: content, activeSwipeIndex: 0, swipes: ['different'] },
+        { content: '', formatted: '<b></b>', activeSwipeIndex: 0, swipes: [] },
+    ];
+    const original = structuredClone(rows);
+    const packet = structuredClone(packSessionMessages(rows));
+    assert.deepEqual([...packet.copies], [3, 1, 2, 0]);
+    restoreSessionMessages(packet.rows, packet.copies);
+    assert.deepEqual(packet.rows, original);
+    assert.deepEqual(rows, original);
+});
+
+test('name macros avoid loading variables and variable macros share the current write scope', async () => {
+    const compiled = await build({ entryPoints: ['src/pipeline/macro-regex-engine.ts'], bundle: true, platform: 'browser', format: 'esm', write: false });
+    const { evaluateMacros } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].contents).toString('base64')}`);
+    let reads = 0;
+    const scope = { count: 1 };
+    const context = { userName: 'You', charName: 'Me', get variables() { reads++; return scope; } };
+    assert.equal(evaluateMacros('{{user}} / {{char}}', context), 'You / Me');
+    assert.equal(reads, 0);
+    assert.equal(evaluateMacros('{{incvar::count}} / {{getvar::count}} / {{get_message_variable::count}}', context), '2 / 2 / 2');
+    assert.equal(reads, 1);
+});
+
 test('chapter saves reuse unchanged long entries without deferring writes or altering previous snapshots', async context => {
     const compiled = await build({ entryPoints: ['src/core/snapshot-codec.ts'], bundle: true, platform: 'node', format: 'esm', write: false });
     const { encodeSnapshots, decodeSnapshot } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].contents).toString('base64')}`);
@@ -364,6 +394,13 @@ test('100-floor compatibility projection keeps unrelated floors off the wire dur
         api.workspaceStore.setState({ messages: [...home.messages, { ...tailNode, id: 'new-tail', parentId: tailNode.id, floor: 100, content: 'new tail' }], activeLeafId: 'new-tail' });
         assert.equal(api.snapshot().messages[99].formatted, 'two ordinary text');
         api.workspaceStore.setState({ messages: home.messages, activeLeafId: home.activeLeafId });
+        const beforeCopy = api.snapshot();
+        const config = api.scopedVariableStore.getState().extension;
+        api.scopedVariableStore.setState({ extension: structuredClone(config) });
+        const afterCopy = api.snapshot();
+        const retransmittedAfterCopy = afterCopy.messages.filter((row, index) => row !== beforeCopy.messages[index]).length;
+        assert.equal(retransmittedAfterCopy, 0, 'restored equivalent regex and component configuration must not resend history');
+        context.diagnostic(`Restored identical display rules: ${retransmittedAfterCopy}/${afterCopy.messages.length} floor records changed`);
         const variableRule = { ...dynamicRule, replaceString: '{{get_chat_variable::chapter}}' };
         api.scopedVariableStore.setState({ extension: { EjsTemplate: { enabled: false }, tipsy_regex: { rules: [staticRule, variableRule] } }, chat: { benchmark: { chapter: 'first' } } });
         const beforeVariables = api.snapshot();

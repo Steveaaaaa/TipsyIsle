@@ -61,7 +61,7 @@ import { NativePluginCommandHost, WorkspacePluginMenu } from '../plugins/native/
 import { commandCompatibilityRuntime, compatibilityStoryReady, subscribeCompatibilityExtensionMenu, getCompatibilityIllustrationAvailable, getCompatibilityExtensionMenu } from '../compatibility/runtime-client';
 import { hostIllustrationKey, type HostIllustration } from '../compatibility/chat-message-codec';
 import { freeChatName } from '../store/chat-archives';
-import { branchExcerpt, swipeId } from '../store/chat-tree';
+import { branchExcerpt, storyRouteCount, swipeId } from '../store/chat-tree';
 import { beginSyncAssetEdit, setStoryRuntimeLoading } from '../core/sync/activity';
 import { GuideWelcome, OnboardingTour, needsFirstRunGuide, rememberFirstRunGuide, type GuideStep } from './OnboardingTour';
 import type { SettingsCategory } from './settings-presentation';
@@ -384,7 +384,9 @@ export function AdaptiveWorkspaceApp() {
             if (generated) setStatusBanner('配图已保存到柏宝绘图库。', { kind: 'success' });
         } finally { setIllustrating(false); }
     }
-    const branchOptions = useMemo(() => getChatBranchOptions(state), [state.messages, state.activeLeafId]);
+    const manageStoryChats = !isFree || showingHome;
+    const branchOptions = useMemo(() => manageStoryChats ? [] : getChatBranchOptions(state), [state.messages, manageStoryChats]);
+    const routeCount = manageStoryChats ? storyRouteCount(state.messages) : branchOptions.length;
     const lastMessage = activeMessages.at(-1);
     const nightChats: NightChatEntry[] = archivedChats.filter(chat => chat.kind === 'free' && chat.id !== state.activeChatId).reverse()
         .map(chat => ({ ...chat, title: chat.messageCount ? chat.title : chat.title === freeChatName ? '新对话' : chat.title }));
@@ -538,7 +540,6 @@ export function AdaptiveWorkspaceApp() {
     const generating = state.isGenerating || state.helperGenerationCount > 0;
     const storyChats = archivedChats.filter(chat => chat.kind !== 'free');
     const storyActiveId = hasStory ? state.activeChatId : '';
-    const manageStoryChats = !isFree || showingHome;
     const nightActionsBusy = clearing || generating || state.mvuExtraAnalysisActive || !!switchingCharacter;
     const shelfNavigation = !compactLayout && <ShelfNavigation night={nightShelf} libraryLabel={textOf(skin, 'library')} onLibrary={showLibrary} onNight={showNightList} />;
     const regenerate = () => {
@@ -603,7 +604,7 @@ export function AdaptiveWorkspaceApp() {
             case 'settings': return button(() => openInspector('schema-settings'), { className: area === 'top' ? 'ttm-btn-ghost' : undefined });
             case 'appearance': return button(() => openAppearance('editor'));
             case 'sidebar-settings': return button(() => openInspector('schema-settings'), { label: '设置' });
-            case 'routes': return button(anchor => openStoryRoutes(undefined, anchor), { iconOnly: area === 'conversation', disabled: !hasStory, title: `${partText(skin, part)}，共 ${branchOptions.length} 条` });
+            case 'routes': return button(anchor => openStoryRoutes(undefined, anchor), { iconOnly: area === 'conversation', disabled: !hasStory, title: `${partText(skin, part)}，共 ${routeCount} 条` });
             case 'profile': return button(setPersonaAnchor, { iconOnly: area === 'conversation', className: area === 'conversation' ? 'ttm-profile-entry ttm-icon-btn' : undefined });
             case 'history': return manageStoryChats ? <span key={id} className="ttm-chat-entries">{area==='conversation' && !showingHome && !isFree && hasStory && <SceneMemoryControls key={state.activeChatId} mobile={compactLayout} capsule />}{button(anchor => setStoryConversationAnchor(current => current ? undefined : anchor), {
                 label: '会话', title: '故事会话', className: area === 'conversation' ? 'ttm-btn-ghost ttm-story-chat-trigger' : undefined,
@@ -628,7 +629,7 @@ export function AdaptiveWorkspaceApp() {
     });
 
     const storyConversationManager = storyConversationAnchor && manageStoryChats && <StoryConversationManager mobile={compactLayout} anchor={storyConversationAnchor} entries={storyConversationEntries()} activeId={storyActiveId}
-        loaded={archivesLoaded} busy={nightActionsBusy || importing} routes={branchOptions.length} onClose={() => { setStoryConversationAnchor(undefined); storyConversationAnchor.focus({ preventScroll: true }); }}
+        loaded={archivesLoaded} busy={nightActionsBusy || importing} routes={routeCount} onClose={() => { setStoryConversationAnchor(undefined); storyConversationAnchor.focus({ preventScroll: true }); }}
         onOpen={async id => {
             if (workspaceStore.getState().activeChatId !== id) await restoreArchivedChat(id);
             if (workspaceStore.getState().activeChatId !== id) throw new Error('会话暂时无法切换，请稍后再试');

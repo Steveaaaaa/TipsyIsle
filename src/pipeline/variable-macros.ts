@@ -7,8 +7,9 @@ function withoutMetadata(value: any): any {
     return value;
 }
 /** Helper's variable macros strip MVU metadata and preserve YAML indentation. */
-export function applyVariableMacros(text: string, scopes: MacroVariableScopes): string {
+export function applyVariableMacros(text: string, source: MacroVariableScopes | (() => MacroVariableScopes)): string {
     if (!/_variable(?:_quoted)?::/i.test(text)) return text;
+    const scopes = typeof source === 'function' ? source() : source;
     const read = (scope: string, path: string) => withoutMetadata(_.get(scopes[scope as keyof MacroVariableScopes] ?? {}, _.unescape(path), null));
     text = text.replace(/\{\{get_(message|chat|character|preset|global)_variable::(.*?)\}\}/gi, (_match, scope, path) => {
         const value = read(scope.toLowerCase(), path); return typeof value === 'string' ? value : JSON.stringify(value);
