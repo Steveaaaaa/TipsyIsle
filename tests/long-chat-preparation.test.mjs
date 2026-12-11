@@ -27,6 +27,97 @@ test('chapter saves reuse unchanged long entries without deferring writes or alt
     }
 });
 
+test('snapshot decoding resolves shared and nested variable records without leaking changes into retained input', async () => {
+    const compiled = await build({ entryPoints: ['src/core/snapshot-codec.ts'], bundle: true, platform: 'node', format: 'esm', write: false });
+    const { decodeSnapshot } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].contents).toString('base64')}`);
+    const envelope = { $format: 'tipsy-snapshot-v2', value: { $tipsyRecord: 'root' } };
+    const stored = { root: { active: { $tipsyRecord: 'alias' }, swipes: [{ $tipsyRecord: 'variables' }, { count: 2 }] },
+        alias: { $tipsyRecord: 'variables' }, variables: { stat_data: { count: 1 }, image: { $tipsyImage: 'image' } }, image: 'data:image/mock' };
+    for (const owned of [false, true]) {
+        const reads = new Set();
+        const value = await decodeSnapshot(structuredClone(envelope), async key => {
+            assert.ok(!reads.has(key)); reads.add(key);
+            return owned ? structuredClone(stored[key]) : stored[key];
+        }, undefined, undefined, 1, owned);
+        assert.equal(value.active, value.swipes[0]);
+        assert.deepEqual(value.active, { stat_data: { count: 1 }, image: 'data:image/mock' });
+        value.active.stat_data.count++;
+        assert.deepEqual(value.swipes[1], { count: 2 });
+        assert.deepEqual(stored.variables, { stat_data: { count: 1 }, image: { $tipsyImage: 'image' } });
+    }
+});
+
+test('old choices survive saving the active route and exporting to an independent reader', async () => {
+    const compiled = await build({ entryPoints: ['src/core/snapshot-codec.ts'], bundle: true, platform: 'node', format: 'esm', write: false });
+    const module = `data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].contents).toString('base64')}`;
+    const codec = await import(module + '#writer');
+    const archived = { stat_data: { day: 6, diary: 'old route '.repeat(1800) } };
+    const recent = { stat_data: { day: 7 } };
+    const unchanged = { content: 'same chapter '.repeat(500) };
+    const point = (variables, chapter) => ({ reply: { extra: { swipeVariables: { 0: structuredClone(variables) } } },
+        messageVariablePages: [{ floor: variables }], continuation: { worldbooks: [{ entries: [unchanged, { content: chapter }] }] } });
+    const old = point(archived, 'old chapter');
+    const active = point(recent, 'new chapter');
+    const node = { id: 'floor', activeSwipeIndex: 1, extra: { swipeVariables: { 0: structuredClone(archived), 1: recent } },
+        branchBases: { original: old }, branchStates: { original: old, selected: active } };
+    const root = { characterId: 'card', activeLeafId: 'floor', messages: [node] };
+    const first = await codec.encodeSnapshots({ workspace_snapshot: root });
+    const db = { ...first.writes }; first.committed();
+    const raw = JSON.stringify(db);
+    assert.equal(raw.split(archived.stat_data.diary).length - 1, 1);
+    assert.equal(raw.split(unchanged.content).length - 1, 1);
+    const reader = await import(module + '#reader');
+    const read = () => reader.decodeSnapshot(db.workspace_snapshot, async key => db[key], undefined, 'workspace_snapshot');
+    const reopened = await read();
+    const edited = { ...reopened, messages: [{ ...reopened.messages[0], content: 'active choice edited' }] };
+    const save = await reader.encodeSnapshots({ workspace_snapshot: edited });
+    Object.assign(db, save.writes); save.committed();
+    const restored = await read();
+    const receiver = await import(module + '#receiver');
+    const portable = receiver.unpackSyncImages(JSON.parse(JSON.stringify(await reader.packSyncImages(restored))));
+    assert.deepEqual(portable.messages[0], { ...node, content: 'active choice edited' });
+});
+
+test('changed snapshot records are fingerprinted once and retried until durable', async context => {
+    const compiled = await build({ entryPoints: ['src/core/snapshot-codec.ts'], bundle: true, platform: 'node', format: 'esm', write: false });
+    const { encodeSnapshots, decodeSnapshot } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].contents).toString('base64')}`);
+    const values = { scoped_variables: { message: Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`floor-${i}`, { text: `${i}:`.repeat(5000) }])) } };
+    const digest = context.mock.method(crypto.subtle, 'digest');
+    const initial = await encodeSnapshots(values);
+    assert.equal(digest.mock.callCount(), 100);
+    const retry = await encodeSnapshots(values);
+    assert.deepEqual(retry.writes, initial.writes);
+    retry.committed();
+    digest.mock.resetCalls();
+    const update = { scoped_variables: { message: { ...values.scoped_variables.message, 'floor-99': { text: 'changed'.repeat(5000) } } } };
+    const changed = await encodeSnapshots(update);
+    assert.equal(digest.mock.callCount(), 1);
+    assert.deepEqual(Object.keys(changed.writes), ['snapshot-record:message-variables:floor-99', 'scoped_variables']);
+    const stored = { ...retry.writes, ...changed.writes };
+    changed.committed();
+    assert.deepEqual(await decodeSnapshot(stored.scoped_variables, async key => stored[key]), update.scoped_variables);
+});
+
+test('one import transaction packs shared branch checkpoints once and can retry before storage confirms', async () => {
+    const compiled = await build({ entryPoints: ['src/core/snapshot-codec.ts'], bundle: true, platform: 'node', format: 'esm', write: false });
+    const { encodeSnapshots, decodeSnapshot } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].contents).toString('base64')}`);
+    let visits = 0;
+    const values = { get count() { visits++; return 7; } };
+    const point = { messageVariablePages: [{ first: values }] };
+    const messages = ['first', 'second'].map(id => ({ id, branchBases: { take: point }, branchStates: { take: point } }));
+    const workspace = { messages };
+    const archive = { characterId: 'fixture', activeLeafId: 'second', messages };
+    const input = { workspace_snapshot: workspace, 'chat_archive:fixture': archive };
+    const first = await encodeSnapshots(input);
+    assert.equal(visits, 1);
+    const retry = await encodeSnapshots(input);
+    assert.equal(visits, 2);
+    assert.deepEqual(retry.writes, first.writes);
+    for (const [collection, expected] of Object.entries(input)) {
+        assert.deepEqual(await decodeSnapshot(retry.writes[collection], async key => retry.writes[key]), structuredClone(expected));
+    }
+});
+
 test('100-floor compatibility projection keeps unrelated floors off the wire during chapter updates', async context => {
     const directory = resolve('node_modules/.cache');
     await mkdir(directory, { recursive: true });
@@ -38,11 +129,14 @@ test('100-floor compatibility projection keeps unrelated floors off the wire dur
     try {
         await build({ stdin: { contents: `
             export { workspaceCompatibilitySnapshot as snapshot } from './src/compatibility/workspace-host';
+            export { messageExtra } from './src/compatibility/chat-message-codec';
             export { requestWorldbook } from './src/compatibility/worldbook-host';
             export { writeHelperWorldbook } from './src/store/workspace/library-actions';
-            export { captureMessageSnapshot, sealBranchPoint } from './src/store/workspace/branches';
+            export { captureMessageSnapshot, restoreMessageSnapshot, sealBranchPoint } from './src/store/workspace/branches';
+            export { schemaRegistryStore } from './src/registry/schema-registry';
             export { copyHelperEntries } from './src/compatibility/worldbook-copy';
             export { workspaceStore } from './src/store/workspace/state';
+            export { applyArchivedChatState, captureChatContinuation } from './src/store/workspace/sessions';
             export { scopedVariableStore } from './src/store/scoped-variable-store';
             export { normalizeLorebook, normalizeCharacterCard } from './src/pipeline/normalizer';`, resolveDir: process.cwd() }, outfile, bundle: true, format: 'esm', platform: 'node', packages: 'external',
             plugins: [{ name: 'raw', setup(plugin) {
@@ -67,6 +161,21 @@ test('100-floor compatibility projection keeps unrelated floors off the wire dur
         let historyReads = 0;
         const checkpoint = { continuation: { get worldbooks() { historyReads++; return [book]; } } };
         const sealed = messages.map(node => ({ ...node, branchStates: { first: checkpoint }, branchBases: { first: checkpoint } }));
+        sealed[0].extra = { ...sealed[0].extra, chatVariables: { checkpointOnly: true }, swipeChatVariables: { 0: { checkpointOnly: true } },
+            swipeTimedStates: { 0: { sample: true } }, swipeTemplateStates: { 0: { sample: true } } };
+        api.applyArchivedChatState({ id: 'benchmark', characterId: api.workspaceStore.getState().activeCharacterId,
+            messages: sealed, activeLeafId: sealed.at(-1).id, timedStates: {}, continuation: api.captureChatContinuation() });
+        assert.equal(historyReads, 0);
+        assert.equal(api.workspaceStore.getState().messages, sealed);
+        const projectionExtra = api.snapshot().messages[0].extra;
+        assert.equal(projectionExtra.chatVariables, undefined);
+        assert.equal(projectionExtra.swipeChatVariables, undefined);
+        assert.equal(projectionExtra.swipeTimedStates, undefined);
+        assert.equal(projectionExtra.swipeTemplateStates, undefined);
+        assert.equal(projectionExtra.swipeVariables, sealed[0].extra.swipeVariables);
+        assert.deepEqual(api.messageExtra(api.snapshot().messages[0]), api.messageExtra(sealed[0]));
+        assert.equal(sealed[0].extra.chatVariables.checkpointOnly, true);
+        api.workspaceStore.setState({ storyWorldbooks: [book] });
         api.workspaceStore.setState({ messages: sealed });
         const changedBook = { ...book, entries: book.entries.map((entry, index) => index ? entry : { ...entry, disabled: !entry.disabled }) };
         let notifications = 0;
@@ -96,7 +205,7 @@ test('100-floor compatibility projection keeps unrelated floors off the wire dur
         assert.equal(library.characters[0].embeddedLorebook, changedBook);
         assert.equal(linked.embeddedLorebook, book);
         assert.equal(historyReads, 0);
-        api.workspaceStore.setState({ characters: beforeLibrary.characters, lorebooks: beforeLibrary.lorebooks });
+        api.workspaceStore.setState({ characters: beforeLibrary.characters, lorebooks: beforeLibrary.lorebooks, storyWorldbooks: [changedBook] });
         const tail = sealed.at(-1), key = `${tail.id}:0`;
         const captureStart = performance.now();
         api.captureMessageSnapshot(tail.id);
@@ -123,6 +232,15 @@ test('100-floor compatibility projection keeps unrelated floors off the wire dur
         assert.equal(replaced.branchBases[key], replaced.branchStates[key]);
         assert.equal(replaced.branchBases.first, checkpoint);
         assert.equal(historyReads, 0);
+        const preset = { ...replaced.branchStates[key].continuation.inUsePreset, name: 'Current preset' };
+        api.workspaceStore.setState({ inUsePreset: preset, storyWorldbooks: [book] });
+        const beforeRestore = api.snapshot();
+        const settings = api.schemaRegistryStore.getState().values;
+        api.restoreMessageSnapshot(tail.id);
+        assert.equal(api.workspaceStore.getState().inUsePreset, preset);
+        assert.ok(api.workspaceStore.getState().storyWorldbooks[0] === changedBook, 'branch worldbook was restored');
+        assert.equal(api.schemaRegistryStore.getState().values, settings);
+        assert.ok(api.snapshot().messages.slice(0, -1).every((row, index) => row === beforeRestore.messages[index]));
         const opening = { ...messages[0], swipes: ['first', 'second'], swipeIds: ['left', 'right'], activeSwipeIndex: 1,
             nativePluginOpeningRoutes: { left: { existing: true } }, extra: { swipeHostMetadata: { 0: { prior: true } } } };
         const route = { plugin: { version: 1 } }, metadata = { newOpening: true };
@@ -145,7 +263,7 @@ test('100-floor compatibility projection keeps unrelated floors off the wire dur
         const initialBytes = bytes(previous.worldbooks);
         assert.deepEqual(previous.chatMetadata.baibai_book.summaries.map(item => item.id), ['kept']);
         assert.ok(initialBytes < oldSize(book));
-        let replacedBytes = 0, writeSnapshotsMs = 0;
+        let replacedBytes = 0, writeSnapshotsMs = 0, reusedArrays = 0;
         const projection = { floorsMs: 0, checked: 0, refreshed: 0 };
         const start = performance.now();
         for (let index = 0; index < 86; index++) {
@@ -167,6 +285,7 @@ test('100-floor compatibility projection keeps unrelated floors off the wire dur
             if (result.changes.length) writeSnapshotsMs += performance.now() - snapshotStart;
             if (result.changes.length) replacedBytes += oldSize(api.workspaceStore.getState().storyWorldbooks[0]);
             retransmitted += next.messages.filter((node, floor) => node !== previous.messages[floor]).length;
+            if (next.messages === previous.messages) reusedArrays++;
             assert.equal(next.worldbooks, previous.worldbooks);
             assert.equal(next.chatMetadata, previous.chatMetadata);
             previous = next;
@@ -175,6 +294,11 @@ test('100-floor compatibility projection keeps unrelated floors off the wire dur
         context.diagnostic(`Worldbooks field, UTF-8 JSON equivalent: initial ${oldSize(book)} -> ${initialBytes} bytes; four chapter flips ${replacedBytes} -> 0 bytes`);
         assert.equal(retransmitted, 0);
         context.diagnostic(`Four chapter updates: ${writeSnapshotsMs.toFixed(1)} ms preparing return snapshots for 100 floors; ${projection.refreshed}/${projection.checked} floor projections refreshed`);
+        if (!process.env.TIPSY_PERF_CARD) {
+            assert.equal(reusedArrays, 86);
+            assert.equal(projection.checked, 0);
+            assert.equal(projection.refreshed, 0);
+        }
         const filteredMetadata = previous.chatMetadata;
         api.workspaceStore.setState({ chatMetadata: { ...metadataWithMemory, tipsy_host_route_messages: { '["floor0","floor0:0"]': { extra: {} } } } });
         assert.deepEqual(api.snapshot().chatMetadata.baibai_book.summaries, []);
@@ -196,8 +320,11 @@ test('100-floor compatibility projection keeps unrelated floors off the wire dur
             assert.deepEqual(api.snapshot().worldbooks[0].entries, order.filter(entry => /\[initvar\]/i.test(entry.comment)).map(({ content, comment }) => ({ content, comment })));
         }
         api.workspaceStore.setState({ storyWorldbooks: [{ ...updatedBook, entries: [{ ...updatedBook.entries[0], content: '@@always_enabled\n@@render_before\n<body>test</body>' }] }] });
-        const withTemplate = api.snapshot();
+        const renderOn = { checked: 0, refreshed: 0, floorsMs: 0 };
+        const withTemplate = api.snapshot(renderOn);
         assert.ok(withTemplate.messages.every(node => node.templatePending));
+        assert.equal(renderOn.checked, messages.length);
+        assert.equal(renderOn.refreshed, messages.length);
         api.scopedVariableStore.setState({ extension: { EjsTemplate: { depth_limit: 0 } } });
         const withLimit = api.snapshot();
         assert.equal(withLimit.messages[0].templatePending, false);
@@ -212,13 +339,70 @@ test('100-floor compatibility projection keeps unrelated floors off the wire dur
         const withRules = api.snapshot();
         assert.equal(withRules.messages[0].formatted, 'floor 0: formatted');
         assert.equal(withRules.messages[99].formatted, 'one formatted');
+        const home = api.workspaceStore.getState();
+        api.workspaceStore.setState({ activeChatId: 'another-chat', messages: [home.messages[0]], activeLeafId: home.messages[0].id });
+        api.snapshot();
+        api.scopedVariableStore.setState({ message: { floor40: { latest: true } },
+            extension: { EjsTemplate: { enabled: false }, tipsy_regex: { rules: structuredClone([staticRule, dynamicRule]) } } });
+        api.workspaceStore.setState({ ...home, messages: structuredClone(home.messages) });
+        const reopenedTiming = { checked: 0, refreshed: 0, floorsMs: 0, reusedFormatting: 0 };
+        const reopened = api.snapshot(reopenedTiming);
+        assert.equal(reopenedTiming.reusedFormatting, 99);
+        assert.deepEqual(reopened.messages.map(node => node.formatted), withRules.messages.map(node => node.formatted));
+        assert.deepEqual(reopened.messages[40].variables, { latest: true });
         random.mock.mockImplementation(() => 0.99);
         api.workspaceStore.setState({ storyWorldbooks: [changedBook] });
         const sample = { checked: 0, refreshed: 0, floorsMs: 0 }, afterToggle = api.snapshot(sample);
-        assert.equal(sample.checked, 100);
+        assert.equal(sample.checked, 1);
         assert.equal(sample.refreshed, 1);
-        assert.equal(afterToggle.messages[0], withRules.messages[0]);
+        assert.equal(afterToggle.messages[0], reopened.messages[0]);
         assert.equal(afterToggle.messages[99].formatted, 'two formatted');
+        const depthRule = { ...staticRule, maxDepth: 0 };
+        api.scopedVariableStore.setState({ extension: { EjsTemplate: { enabled: false }, tipsy_regex: { rules: [depthRule, dynamicRule] } } });
+        assert.equal(api.snapshot().messages[99].formatted, 'two formatted');
+        const tailNode = home.messages[99];
+        api.workspaceStore.setState({ messages: [...home.messages, { ...tailNode, id: 'new-tail', parentId: tailNode.id, floor: 100, content: 'new tail' }], activeLeafId: 'new-tail' });
+        assert.equal(api.snapshot().messages[99].formatted, 'two ordinary text');
+        api.workspaceStore.setState({ messages: home.messages, activeLeafId: home.activeLeafId });
+        const variableRule = { ...dynamicRule, replaceString: '{{get_chat_variable::chapter}}' };
+        api.scopedVariableStore.setState({ extension: { EjsTemplate: { enabled: false }, tipsy_regex: { rules: [staticRule, variableRule] } }, chat: { benchmark: { chapter: 'first' } } });
+        const beforeVariables = api.snapshot();
+        assert.equal(beforeVariables.messages[99].formatted, 'first formatted');
+        api.scopedVariableStore.setState(draft => {
+            draft.chat.benchmark.chapter = 'second';
+            draft.message.floor40 = { counter: 8 };
+        });
+        api.workspaceStore.setState(draft => { draft.messages[40].extra.swipeVariables[0].stat_data.floor = 8; });
+        const variableTiming = { checked: 0, refreshed: 0, floorsMs: 0 }, afterVariables = api.snapshot(variableTiming);
+        assert.equal(variableTiming.checked, 2);
+        assert.equal(variableTiming.refreshed, 2);
+        assert.equal(afterVariables.messages[99].formatted, 'second formatted');
+        assert.equal(afterVariables.messages[40].variables.counter, 8);
+        assert.equal(afterVariables.messages[40].extra.swipeVariables[0].stat_data.floor, 8);
+        assert.equal(afterVariables.messages.filter((node, index) => node !== beforeVariables.messages[index]).length, 2);
+        context.diagnostic(`Chat variable + floor state update: ${variableTiming.checked} floors checked, ${variableTiming.refreshed} rebuilt, ${variableTiming.floorsMs.toFixed(2)} ms`);
+
+        api.scopedVariableStore.setState(draft => { delete draft.message.floor40; });
+        const removedVariableTiming = { checked: 0, refreshed: 0, floorsMs: 0 }, afterRemoval = api.snapshot(removedVariableTiming);
+        assert.equal(removedVariableTiming.checked, 1);
+        assert.equal(removedVariableTiming.refreshed, 0);
+        assert.deepEqual(afterRemoval.messages[40].variables, {});
+        assert.equal(afterRemoval.messages[99], afterVariables.messages[99]);
+
+        // An off-route fork still changes route badges on shared history.
+        const fork = { ...api.workspaceStore.getState().messages[99], id: 'alternative' };
+        api.workspaceStore.setState(draft => { draft.messages.push(fork); });
+        const afterFork = api.snapshot();
+        assert.equal(afterFork.messages[98].routeCount, afterRemoval.messages[98].routeCount + 1);
+        const current = await api.requestWorldbook('worldbook.read', { name: book.name });
+        const write = { name: book.name, version: current.version, changes: [{ index: 0, uid: current.entries[0].uid, fields: { content: 'save failure fixture' }, removed: [] }] };
+        const setItem = globalThis.localStorage.setItem;
+        globalThis.localStorage.setItem = (key, value) => {
+            if (key === 'tipsy_isle:v1:snapshot_bundle') throw new Error('fixture write rejected');
+            setItem(key, value);
+        };
+        try { await assert.rejects(api.requestWorldbook('worldbook.update', write), /fixture write rejected/); }
+        finally { globalThis.localStorage.setItem = setItem; }
     } finally {
         if (original) Object.defineProperty(globalThis, 'localStorage', original); else delete globalThis.localStorage;
         await rm(outfile, { force: true });
@@ -316,6 +500,11 @@ test('offline storage reads one consistent envelope per load, including nested r
         storage.set(envelope, JSON.stringify({ snapshots }));
         const first = await platformStorage.loadSnapshot('story', null);
         assert.equal(reads, 1);
+        const batch = await platformStorage.loadSnapshots({ story: null, shared: null, missing: 'fallback' });
+        assert.equal(reads, 2);
+        assert.equal(batch.story.at(-1).shared.value, 1);
+        assert.equal(batch.shared.value, 1);
+        assert.equal(batch.missing, 'fallback');
         assert.equal(first.length, 45);
         assert.equal(first[0].shared, first.at(-1).shared);
         snapshots.shared.value = 2;

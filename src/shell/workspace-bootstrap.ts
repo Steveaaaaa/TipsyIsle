@@ -4,7 +4,7 @@ import { initializeNativeRuntime } from '../core/native-runtime';
 import { androidGenerationAvailable } from '../core/android-generation';
 import { refreshExtensionCatalog } from '../compatibility/extension-host';
 import { hydrateWorkspaceFromPlatform, authorMessageRevision, setStatusBanner } from '../store/workspace-store';
-import { hydrateVariablesFromPlatform } from '../store/scoped-variable-store';
+import { hydrateVariablesFromPlatform, type ScopedVariableState } from '../store/scoped-variable-store';
 import { hydrateThemeFromPlatform } from '../theme/theme-engine';
 import { hydrateAppearance } from '../theme/appearance-store';
 import { initializeNativePlugins } from '../plugins/native/catalog';
@@ -14,6 +14,8 @@ import { initializeStoryChanges } from '../plugins/native/events';
 import { registeredSnapshots, suspendRegisteredPersistence } from '../store/persistence';
 import { installWorkspaceCompatibility } from '../compatibility/workspace-host';
 import { diagnosticErrorKind, diagnosticOperation } from '../core/diagnostics';
+import { platformStorage } from '../core/platform-bridge';
+import type { WorkspaceSnapshots } from '../store/workspace/hydrate';
 
 installWorkspaceCompatibility();
 let bootstrap: Promise<void> | undefined;
@@ -36,9 +38,16 @@ export function initializeWorkspace(): Promise<void> {
         const finish = suspendRegisteredPersistence();
         try {
             stage = '恢复会话与变量';
-            await hydrateVariablesFromPlatform();
-            measured('变量读取');
-            await hydrateWorkspaceFromPlatform(false);
+            // Read the three independent startup snapshots in one storage-queue
+            // turn. Native Android storage and the local gateway both support a
+            // single batched read, while hydration keeps its original ordering.
+            const startupSnapshots = await platformStorage.loadSnapshots<WorkspaceSnapshots & {
+                scoped_variables: Partial<ScopedVariableState> | null;
+            }>({ scoped_variables: null, workspace_snapshot: null, workspace_assets: null });
+            measured('读取并解码存档');
+            await hydrateVariablesFromPlatform(startupSnapshots.scoped_variables);
+            measured('恢复变量');
+            await hydrateWorkspaceFromPlatform(false, startupSnapshots);
             measured('恢复工作区');
             stage = '载入扩展目录';
             await refreshExtensionCatalog();

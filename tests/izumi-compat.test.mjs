@@ -71,10 +71,14 @@ async function loadTestBundle() {
                 'export { assetCatalog, requestAsset } from "./src/compatibility/asset-host.ts";',
                 'export { installHostFetch } from "./src/compatibility/host-fetch.ts";',
                 'export { authorDocument } from "./src/compatibility/author-document.ts";',
-                'export { commitPromptVariableChanges } from "./src/store/workspace/prompt-commit.ts";',
+                'export { commitPromptTask, commitPromptVariableChanges, createPromptCommitTiming } from "./src/store/workspace/prompt-commit.ts";',
+                'export { platformStorage } from "./src/core/platform-bridge.ts";',
                 'export { createPromptAssemblyInput, TemplateInputChangedError } from "./src/store/workspace/prompt.ts";',
                 'export { assemblePromptPipeline } from "./src/pipeline/prompt-assembler.ts";',
                 'export { TemplateRuntime } from "./src/pipeline/template-runtime.ts";',
+                'export { messageExtra } from "./src/compatibility/chat-message-codec.ts";',
+                'export { templateTaskMessages, templateHistoryDelta, applyTemplateHistory, initialTemplateHistory } from "./src/compatibility/template-transport.ts";',
+                'export { ResidentTemplateHost } from "./src/compatibility/template-host.ts";',
                 'export { ignoreUpdateVersion, releaseNotesView } from "./src/core/app-update.ts";',
                 'export { notificationStore } from "./src/store/notification-store.ts";',
             ].join('\n'),
@@ -108,6 +112,196 @@ async function loadTestBundle() {
         throw error;
     }
 }
+
+test('template acceptance reuses detached baselines and snapshots changed swipe values', async t => {
+    const { mod, cleanup } = await loadTestBundle();
+    t.after(cleanup);
+    const unchanged = { profile: { level: 1 } };
+    const active = { profile: { level: 2 } };
+    const alternative = { profile: { level: 3 } };
+    const messages = [
+        { id: 'opening', floor: 0, role: 'assistant', content: 'start', swipes: ['start'], activeSwipeIndex: 0, extra: { swipeVariables: { 0: unchanged } } },
+        { id: 'reply', floor: 1, role: 'assistant', content: 'reply', swipes: ['reply', 'alternative'], activeSwipeIndex: 0, extra: { swipeVariables: { 0: { old: true }, 1: alternative } } },
+    ];
+    const runtime = new mod.TemplateRuntime({ chatId: 'fixture', character: { id: 'test' }, preset: { id: 'test' }, lorebooks: [], messages, initialMessageVariables: { reply: active } });
+    const authorVariables = runtime.findVariables('profile', 2);
+    authorVariables.profile.level = 4;
+    runtime.acceptChanges();
+    assert.equal(runtime.input.messages[0].extra.swipeVariables[0], unchanged);
+    assert.equal(runtime.input.messages[1].extra.swipeVariables[1], alternative);
+    assert.equal(runtime.input.messages[1].extra.swipeVariables[0].profile.level, 4);
+    assert.equal(runtime.hasChanges(), false);
+    authorVariables.profile.level = 5;
+    assert.equal(runtime.input.initialMessageVariables.reply.profile.level, 4);
+    assert.equal(runtime.input.messages[1].extra.swipeVariables[0].profile.level, 4);
+    assert.equal(runtime.changes().messageVariableChanges.reply.profile.level, 5);
+
+    const scopes = { global: {}, chat: {} };
+    const hostMessages = messages.map(node => ({ ...node, variables: node.id === 'reply' ? active : unchanged }));
+    runtime.synchronizeScopes(scopes, hostMessages);
+    assert.equal(runtime.needsScopeSync(scopes, hostMessages), false);
+    const checkpoint = runtime.checkpoint();
+    runtime.findVariables('profile', 2).profile.level = 7;
+    assert.equal(runtime.changes().messageVariableChanges.reply.profile.level, 7);
+    assert.equal(hostMessages[1].variables.profile.level, 2);
+    runtime.restore(checkpoint);
+    assert.equal(runtime.findVariables('profile', 2).profile.level, 2);
+});
+
+test('historical message contexts restore variables even if an author mutates a retained reference', async t => {
+    const { mod, cleanup } = await loadTestBundle();
+    t.after(cleanup);
+    const messages = [
+        { id: 'opening', floor: 0, role: 'assistant', content: 'start', swipes: ['start'], activeSwipeIndex: 0 },
+        { id: 'reply', floor: 1, role: 'assistant', content: 'reply', swipes: ['reply'], activeSwipeIndex: 0 },
+    ];
+    const runtime = new mod.TemplateRuntime({ chatId: 'fixture', character: { id: 'test' }, preset: { id: 'test' }, lorebooks: [], messages,
+        initialVariables: { marker: 'current', nested: { value: 1 } } });
+    const originalNested = runtime.getvar('nested');
+    await runtime.withMessageContext('opening', async () => {
+        assert.notEqual(runtime.variables.nested, originalNested);
+        runtime.variables.marker = 'historical floor';
+        runtime.variables.nested.value = 9;
+        originalNested.value = 10;
+    });
+    assert.equal(runtime.variables.marker, 'current');
+    assert.notEqual(runtime.variables.nested, originalNested);
+    assert.equal(runtime.variables.nested.value, 1);
+});
+
+test('template message extras remain detached with saved swipes and route overrides', async t => {
+    const { mod, cleanup } = await loadTestBundle();
+    t.after(cleanup);
+    const node = { id: 'floor', activeSwipeIndex: 0, swipes: ['text'], extra: { swipeVariables: { 0: { hidden: true } } } };
+    const empty = mod.messageExtra(node);
+    empty.changed = true;
+    assert.deepEqual(mod.messageExtra(node), {});
+
+    const saved = { reasoning_signature: 'saved' };
+    node.extra.helperSwipeInfo = { 0: saved };
+    const scalar = mod.messageExtra(node);
+    scalar.reasoning_signature = 'changed';
+    assert.deepEqual(mod.messageExtra(node), saved);
+    assert.equal(saved.reasoning_signature, 'saved');
+
+    const route = { bbs_leaf: { id: 'branch', delta: { chapter: 1 } } };
+    const metadata = { tipsy_host_route_messages: { '["floor","floor:0"]': { extra: route } } };
+    const result = mod.messageExtra(node, 0, metadata);
+    assert.deepEqual(result, { ...saved, ...route });
+    result.bbs_leaf.delta.chapter = 2;
+    assert.equal(route.bbs_leaf.delta.chapter, 1);
+});
+
+test('historical prompt macros keep reading the latest role messages across cached message indexes', async t => {
+    const { mod, cleanup } = await loadTestBundle();
+    t.after(cleanup);
+    const messages = [
+        { id: 'opening', floor: 0, role: 'assistant', content: 'first reply', swipes: ['first reply'], activeSwipeIndex: 0 },
+        { id: 'question', floor: 1, role: 'user', content: 'latest question', swipes: ['latest question'], activeSwipeIndex: 0 },
+        { id: 'reply', floor: 2, role: 'assistant', content: '{{lastUserMessage}}', swipes: ['{{lastUserMessage}}'], activeSwipeIndex: 0 },
+    ];
+    const runtime = new mod.TemplateRuntime({ chatId: 'fixture', userName: 'User', character: { id: 'test', name: 'Character' },
+        preset: { id: 'test', rawData: {} }, lorebooks: [], messages });
+    const prepared = await runtime.withMessageContext('reply', async () => runtime.prepare(messages[2].content, 0, 'assistant'));
+    assert.equal(prepared, 'latest question');
+    messages[1].content = 'edited question';
+    messages[1].swipes[0] = 'edited question';
+    const updated = await runtime.withMessageContext('reply', async () => runtime.prepare(messages[2].content, 0, 'assistant'));
+    assert.equal(updated, 'edited question');
+});
+
+test('compact preload sends the full author-visible history and preserves swipe writes and rollback', async t => {
+    const { mod, cleanup } = await loadTestBundle();
+    t.after(cleanup);
+    const input = { chatId: 'fixture', character: { id: 'card', name: 'Card' }, preset: { id: 'preset' }, lorebooks: [], userName: 'User',
+        templateTask: { type: 'preload' }, initialMessageVariables: { reply: { profile: { level: 2 } } }, messages: [
+            { id: 'opening', floor: 0, role: 'assistant', content: 'start', swipes: ['start'], activeSwipeIndex: 0,
+                extra: { swipeVariables: { 0: { fallback: true } }, chatVariables: { checkpointOnly: true }, marker: 'author-visible' } },
+            { id: 'reply', floor: 1, role: 'assistant', content: 'reply', swipes: ['reply', 'alternative'], activeSwipeIndex: 0,
+                extra: { swipeVariables: { 0: { old: true }, 1: { alternative: true } }, tipsy_template_variables_initialized: { 1: true } } },
+        ] };
+    const compact = { ...input, messages: mod.templateTaskMessages(input) };
+    assert.equal(compact.messages[0].extra.chatVariables, undefined);
+    assert.deepEqual(compact.messages[0].extra.swipeVariables, input.messages[0].extra.swipeVariables);
+    assert.deepEqual(compact.messages[1].extra.swipeVariables, { 1: { alternative: true } });
+    assert.deepEqual(input.messages[1].extra.swipeVariables[0], { old: true });
+    const run = async request => {
+        const seen = [];
+        const host = new mod.ResidentTemplateHost({ prepare: context => {
+            seen.push(structuredClone(context.SillyTavern.chat));
+            context.SillyTavern.chat[1].data.profile.level = 4;
+            context.SillyTavern.chat[1].variables[1].alternative = false;
+        } }, async () => {});
+        const { templateTransactionId, ...result } = await host.run(structuredClone(request));
+        host.claim(templateTransactionId);
+        host.finish(templateTransactionId, false);
+        await host.whenIdle();
+        assert.equal(host.current, undefined);
+        return { seen, result };
+    };
+    const before = await run(input);
+    assert.deepEqual(await run(compact), before);
+    assert.equal(before.seen[0][0].data.fallback, true);
+    assert.equal(before.seen[0][0].extra.marker, 'author-visible');
+    assert.equal(before.seen[0][1].data.profile.level, 2);
+    assert.equal(before.result.messageSwipeVariableChanges.reply[0].profile.level, 4);
+    assert.equal(before.result.messageSwipeVariableChanges.reply[1].alternative, false);
+
+    const rows = input.messages.map(node => ({ ...node, variables: input.initialMessageVariables[node.id] ?? {} }));
+    const startup = mod.templateHistoryDelta(input, mod.initialTemplateHistory(rows));
+    assert.deepEqual(startup.history.variables, {});
+    const initialized = mod.applyTemplateHistory(structuredClone(startup.history), mod.initialTemplateHistory(structuredClone(rows)));
+    assert.deepEqual(await run({ ...input, messages: [...initialized.messages.values()], initialMessageVariables: Object.fromEntries(initialized.variables) }), before);
+    assert.equal(initialized.variables.has('opening'), false);
+    const edited = { ...input, initialMessageVariables: { reply: { profile: { level: 8 } } } };
+    assert.deepEqual(mod.templateHistoryDelta(edited, mod.initialTemplateHistory(rows)).history.variables, edited.initialMessageVariables);
+    const seed = mod.templateHistoryDelta(input);
+    const baseline = mod.applyTemplateHistory(structuredClone(seed.history));
+    const generation = { ...input, templateTask: undefined, tokenizer: 'estimate', maxContextTokens: 4096, maxResponseTokens: 128,
+        initialMessageVariables: {}, messages: [input.messages[0], { ...input.messages[1], content: 'updated reply', swipes: ['updated reply', 'alternative'] }] };
+    const next = mod.templateHistoryDelta(generation, seed.next);
+    assert.deepEqual(next.history.messages.map(node => node.id), ['reply']);
+    assert.deepEqual(next.history.variables, {});
+    const restored = mod.applyTemplateHistory(structuredClone(next.history), baseline);
+    assert.equal(restored.messages.get('opening'), baseline.messages.get('opening'));
+    assert.equal(restored.variables.has('reply'), false);
+    assert.deepEqual(restored.messages.get('reply').extra.swipeVariables[0], { old: true });
+    const fullGeneration = await run({ ...generation, initialMessageVariables: { reply: { profile: { level: 2 } } } });
+    const retry = { ...generation, initialMessageVariables: input.initialMessageVariables };
+    const retryDelta = mod.templateHistoryDelta(retry, next.next);
+    const replay = mod.applyTemplateHistory(structuredClone(retryDelta.history), restored);
+    assert.deepEqual(await run({ ...retry, messages: [...replay.messages.values()], initialMessageVariables: Object.fromEntries(replay.variables) }), fullGeneration);
+});
+
+test('a failed prompt save rolls back variables, and retry preserves the persisted baseline', async t => {
+    const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    installMemoryLocalStorage();
+    t.after(() => { if (storage) Object.defineProperty(globalThis, 'localStorage', storage); else delete globalThis.localStorage; });
+    t.mock.method(globalThis, 'fetch', async () => ({ ok: false }));
+    const { mod, cleanup } = await loadTestBundle();
+    t.after(cleanup);
+    mod.workspaceStore.setState({ activeChatId: 'prompt-rollback' });
+    const input = mod.createPromptAssemblyInput();
+    const result = { variableChanges: { chapter: 2 }, globalVariableChanges: {} };
+    const readChapter = () => mod.getScopedVariables('chat', { chatId: 'prompt-rollback' }).chapter;
+    const originalWrite = globalThis.localStorage.setItem;
+    const rejectWrite = t.mock.method(globalThis.localStorage, 'setItem', (key, value) => {
+        if (key === 'tipsy_isle:v1:snapshot_bundle') {
+            assert.equal(readChapter(), 2);
+            throw new Error('fixture disk failure');
+        }
+        originalWrite(key, value);
+    });
+    await assert.rejects(mod.commitPromptTask(result, input), /fixture disk failure/);
+    assert.equal(readChapter(), undefined);
+    rejectWrite.mock.restore();
+    const timing = mod.createPromptCommitTiming('retry');
+    await mod.commitPromptTask(result, input, undefined, timing);
+    assert.equal(readChapter(), 2);
+    assert.ok(timing.snapshot.records > 0);
+    const stored = await mod.platformStorage.loadSnapshot('scoped_variables', null);
+    assert.equal(stored.chat['prompt-rollback'].chapter, 2);
+});
 
 test('extensionModule provides all Izumi-required adapters and vite bundles all script modules', async () => {
     const expectedModules = [

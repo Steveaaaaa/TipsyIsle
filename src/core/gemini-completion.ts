@@ -228,7 +228,7 @@ export async function requestGeminiCompletion(req: StreamCompletionRequest): Pro
     if (!headers.has('content-type')) headers.set('content-type', 'application/json');
     if (streaming && !headers.has('accept')) headers.set('accept', 'text/event-stream');
     req.signal?.throwIfAborted();
-    return platformFetch(endpoint.href, { method: 'POST', headers, body: JSON.stringify(body), signal: req.signal }, false, true, req.prepareAndroidDraft);
+    return platformFetch(endpoint.href, { method: 'POST', headers, body: JSON.stringify(body), signal: req.signal }, false, true, req.prepareAndroidDraft, req.onModelDispatch);
 }
 
 interface GeminiReply {

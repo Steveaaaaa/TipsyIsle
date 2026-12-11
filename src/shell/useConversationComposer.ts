@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { compatibilityComposer, connectCompatibilityComposer, connectCompatibilityComposerSubmit, editCompatibilityComposer } from '../compatibility/composer-bridge';
 import { readExtensionVariables } from '../compatibility/extension-variables';
 import { commandCompatibilityRuntime, compatibilityStoryReady, getCompatibilityScriptButtons, subscribeCompatibilityScriptButtons, getCompatibilityExtensionMenu, subscribeCompatibilityExtensionMenu } from '../compatibility/runtime-client';
@@ -24,12 +24,15 @@ export function useConversationComposer(state: WorkspaceState, canPlay: boolean,
                 menu: quickReplyContextItems(quickReplySettings, link.set.name, reply.id) }))) : [],
         [quickReplySettings, state.activeChatId, state.activeCharacterId]);
 
-    const executeCommand = async (rawScript: string): Promise<string> => (await commandCompatibilityRuntime('slash', [rawScript], true)).pipe ?? '';
-    const runSlashCommand = (rawScript: string): Promise<string> => runUiAction('执行指令', () => executeCommand(rawScript), '');
-    const requestGenerate = (promptOverride?: string): Promise<string> =>
-        compatibilityStoryReady(state.activeChatId) ? runUiAction('生成回复', () => sendUserMessageAndGenerate(promptOverride, 'normal', true), '') : Promise.resolve('');
+    // Both reach VirtualChatStream rows, so a fresh identity would defeat their memoization.
+    const executeCommand = useCallback(async (rawScript: string): Promise<string> => (await commandCompatibilityRuntime('slash', [rawScript], true)).pipe ?? '', []);
+    const runSlashCommand = useCallback((rawScript: string): Promise<string> => runUiAction('执行指令', () => executeCommand(rawScript), ''), [executeCommand]);
+    const requestGenerate = useCallback((promptOverride?: string): Promise<string> =>
+        compatibilityStoryReady(state.activeChatId) ? runUiAction('生成回复', () => sendUserMessageAndGenerate(promptOverride, 'normal', true), '') : Promise.resolve(''),
+        [state.activeChatId]);
 
     const send = async (text = isFree ? freeDraft : inputDraft, fromAuthor = false) => {
+        const submittedAt = performance.now();
         const trimmed = text.trim();
         if (isFree) {
             if (!trimmed || fromAuthor || !canPlay || state.isGenerating) return;
@@ -44,7 +47,7 @@ export function useConversationComposer(state: WorkspaceState, canPlay: boolean,
         compatibilityComposer('');
         const sent = await runUiAction('发送消息', async () => {
             if (trimmed.startsWith('/')) await executeCommand(trimmed);
-            else await sendUserMessageAndGenerate(trimmed, 'normal', !fromAuthor);
+            else await sendUserMessageAndGenerate(trimmed, 'normal', !fromAuthor, submittedAt);
             return true;
         }, false);
         if (!sent && !compatibilityComposer()) compatibilityComposer(trimmed);

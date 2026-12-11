@@ -124,6 +124,7 @@ export class TemplateRuntime {
     private currentMessageId: string | undefined;
     private currentSwipeIndex: number | undefined;
     private currentWorldInfo: LorebookEntry | undefined;
+    private roleMessageCache?: { messages: ChatMessageNode[]; byId: Map<string, number>; last: Map<ChatMessageNode['role'], ChatMessageNode>; visibleLast: Map<ChatMessageNode['role'], ChatMessageNode> };
     private eventLorebooks?: NormalizedLorebook[];
     private sandbox?: TemplateSandbox;
     private getSandbox(): TemplateSandbox | undefined {
@@ -138,6 +139,11 @@ export class TemplateRuntime {
     private nextRunId = 0;
     private preparedStage?: { context: Record<string, any>; defaults: Record<string, any> };
     private synchronizedSources?: { scopes: { global: Record<string, any>; chat: Record<string, any> }; messages: Array<ChatMessageNode & { variables: Record<string, any> }> };
+    /** True only when a new host snapshot could replace some live template data. */
+    needsScopeSync(scopes: { global: Record<string, any>; chat: Record<string, any> }, messages: Array<ChatMessageNode & { variables: Record<string, any> }>): boolean {
+        const previous = this.synchronizedSources;
+        return previous?.messages !== messages || previous.scopes.global !== scopes.global || previous.scopes.chat !== scopes.chat;
+    }
     private readonly authorContexts = new WeakSet<object>();
     ownsContext(value: unknown): boolean { return !!value && typeof value === 'object' && this.authorContexts.has(value); }
     /** Only the outer pipeline changes stage/message context, sequentially. Nested
@@ -177,12 +183,26 @@ export class TemplateRuntime {
             onSetGlobalVariable: this.environment.isDryRun ? undefined : (key: string, value: unknown) => { this.globalChanges[key] = value; },
         };
     }
-    private lastRoleMessage(role: ChatMessageNode['role'], visibleOnly = false) {
+    private messageIndexes() {
         const messages = this.input.messages;
-        for (let index = messages.length - 1; index >= 0; index--) {
-            const node = messages[index];
-            if (node.role === role && (!visibleOnly || !node.isHidden)) return node;
+        let cache = this.roleMessageCache;
+        if (cache?.messages !== messages) {
+            const byId = new Map<string, number>();
+            const last = new Map<ChatMessageNode['role'], ChatMessageNode>();
+            const visibleLast = new Map<ChatMessageNode['role'], ChatMessageNode>();
+            for (let index = messages.length - 1; index >= 0; index--) {
+                const node = messages[index];
+                byId.set(node.id, index);
+                if (!last.has(node.role)) last.set(node.role, node);
+                if (!node.isHidden && !visibleLast.has(node.role)) visibleLast.set(node.role, node);
+            }
+            cache = this.roleMessageCache = { messages, byId, last, visibleLast };
         }
+        return cache;
+    }
+    private lastRoleMessage(role: ChatMessageNode['role'], visibleOnly = false) {
+        const cache = this.messageIndexes();
+        return (visibleOnly ? cache.visibleLast : cache.last).get(role);
     }
     variableScopes() {
         const node = this.message(this.currentMessageId);
@@ -216,13 +236,19 @@ export class TemplateRuntime {
             stage === 'world_info' || stage === 'render' ? { generate: stage === 'world_info', message: stage === 'render', worldinfo: true, html: true } : undefined));
     }
     finish(text: string): string {
-        return text.split(/(<%[\s\S]*?%>)/g).map(part => part.startsWith('<%') ? part : evaluateMacros(this.hooks.hostMacros?.(this.nativeMacroMask?.(part) ?? part) ?? this.nativeMacroMask?.(part) ?? part, {
-            ...this.macroContext(),
-            variables: this.environment.isDryRun ? structuredClone(this.variables) : this.variables,
-            globalVariables: this.environment.isDryRun ? structuredClone(this.globals) : this.globals,
-            onSetVariable: this.environment.isDryRun ? undefined : this.recordLocalChange,
-            onSetGlobalVariable: this.environment.isDryRun ? undefined : (key: string, value: unknown) => { this.globalChanges[key] = value; },
-        })).join('');
+        return text.split(/(<%[\s\S]*?%>)/g).map(part => {
+            if (part.startsWith('<%')) return part;
+            const masked = this.nativeMacroMask?.(part) ?? part;
+            const expanded = this.hooks.hostMacros?.(masked) ?? masked;
+            if (!expanded.includes('{{') && !expanded.includes('<')) return expanded;
+            return evaluateMacros(expanded, {
+                ...this.macroContext(),
+                variables: this.environment.isDryRun ? structuredClone(this.variables) : this.variables,
+                globalVariables: this.environment.isDryRun ? structuredClone(this.globals) : this.globals,
+                onSetVariable: this.environment.isDryRun ? undefined : this.recordLocalChange,
+                onSetGlobalVariable: this.environment.isDryRun ? undefined : (key: string, value: unknown) => { this.globalChanges[key] = value; },
+            });
+        }).join('');
     }
     hostEvent(name: string, ...args: any[]): Promise<void> {
         return this.input.templatePreview ? Promise.resolve() : this.hooks.event?.(name, ...args) ?? Promise.resolve();
@@ -443,8 +469,12 @@ export class TemplateRuntime {
         this.currentSwipeIndex = input.messages.at(-1)?.activeSwipeIndex;
         for (const node of input.messages) {
             this.initializedSwipes[node.id] = { ...(node.extra?.tipsy_template_variables_initialized as Record<string, boolean> ?? {}) };
-            this.swipeVariables[node.id] = structuredClone(node.extra?.swipeVariables ?? {}) as Record<string, Record<string, any>>;
-            if (Object.hasOwn(this.messageVariables, node.id)) this.swipeVariables[node.id][node.activeSwipeIndex] = this.messageVariables[node.id];
+            const saved = (node.extra?.swipeVariables ?? {}) as Record<string, Record<string, any>>;
+            const hasActiveScope = Object.hasOwn(this.messageVariables, node.id);
+            const swipes = structuredClone(hasActiveScope && Object.hasOwn(saved, node.activeSwipeIndex)
+                ? { ...saved, [node.activeSwipeIndex]: undefined } : saved);
+            if (hasActiveScope) swipes[node.activeSwipeIndex] = this.messageVariables[node.id];
+            this.swipeVariables[node.id] = swipes as Record<string, Record<string, any>>;
         }
         this.recache();
     }
@@ -478,8 +508,8 @@ export class TemplateRuntime {
     }
     /** Snapshot data can refresh outside a task without dropping resident author functions. */
     synchronizeScopes(scopes: { global: Record<string, any>; chat: Record<string, any> }, messages: Array<ChatMessageNode & { variables: Record<string, any> }>): void {
+        if (!this.needsScopeSync(scopes, messages)) return;
         const previous = this.synchronizedSources;
-        if (previous?.messages === messages && previous.scopes.global === scopes.global && previous.scopes.chat === scopes.chat) return;
         this.synchronizedSources = { scopes, messages };
         const current = this.currentMessageId;
         const oldInputs = this.input.messages;
@@ -495,12 +525,15 @@ export class TemplateRuntime {
                 values[node.id] = oldValues![node.id];
                 return oldInputs[index];
             }
-            values[node.id] = structuredClone(node.variables);
+            // The snapshot stays in the frame; author code edits separate working buckets.
+            values[node.id] = node.variables;
             this.messageVariables[node.id] = structuredClone(node.variables);
             this.initializedSwipes[node.id] = { ...(node.extra?.tipsy_template_variables_initialized as Record<string, boolean> ?? {}) };
-            this.swipeVariables[node.id] = structuredClone(node.extra?.swipeVariables ?? {}) as Record<string, Record<string, any>>;
+            const saved = (node.extra?.swipeVariables ?? {}) as Record<string, Record<string, any>>;
+            this.swipeVariables[node.id] = structuredClone({ ...saved, [node.activeSwipeIndex]: undefined }) as Record<string, Record<string, any>>;
             this.swipeVariables[node.id][node.activeSwipeIndex] = structuredClone(node.variables);
-            return structuredClone(node);
+            // Template content edits only replace the row and its active swipe.
+            return { ...node, swipes: [...node.swipes] };
         });
         for (const id of Object.keys(this.swipeVariables)) if (!Object.hasOwn(values, id)) {
             delete this.swipeVariables[id]; delete this.initializedSwipes[id]; delete this.messageVariables[id];
@@ -678,7 +711,7 @@ export class TemplateRuntime {
      * The marker is separate from its values so deleting a key does not resurrect it. */
     private inheritMessageVariables(): boolean {
         if (!this.features.enabled || this.environment.runType === 'preparation') return false;
-        const index = this.input.messages.findIndex(node => node.id === this.currentMessageId);
+        const index = this.currentMessageId === undefined ? -1 : this.messageIndexes().byId.get(this.currentMessageId) ?? -1;
         if (index <= 0) return false;
         const node = this.input.messages[index], swipe = this.currentSwipeIndex ?? node.activeSwipeIndex;
         const initialized = this.initializedSwipes[node.id] ??= {};
@@ -698,6 +731,7 @@ export class TemplateRuntime {
     async withMessageContext<T>(id: string, run: () => Promise<T>): Promise<T> {
         const previous = this.currentMessageId;
         const previousSwipe = this.currentSwipeIndex;
+        // Authors can retain nested variable references across template calls.
         const cached = structuredClone(this.variables);
         this.currentMessageId = id;
         this.currentSwipeIndex = this.message(id)?.activeSwipeIndex;
@@ -742,7 +776,8 @@ export class TemplateRuntime {
         const messages = this.input.messages;
         if (id === undefined || id === 'latest') return messages.at(-1);
         const n = Number(id);
-        return messages.find(m => m.id === id) ?? (Number.isInteger(n) ? messages.at(n) : undefined);
+        const index = typeof id === 'string' ? this.messageIndexes().byId.get(id) : undefined;
+        return index === undefined ? (Number.isInteger(n) ? messages.at(n) : undefined) : messages[index];
     }
     private bucket(options: Record<string, any> = {}): Record<string, any> {
         const scope = options.scope ?? options.type ?? 'cache';
@@ -1166,8 +1201,7 @@ export class TemplateRuntime {
             messageVariableChanges: this.messageChanges, messageSwipeVariableChanges: this.messageSwipeChanges,
             templateInjections: this.injections.snapshot(), templateActivations: this.activationSnapshot() };
     }
-    hasChanges(): boolean {
-        const changes = this.changes();
+    hasChanges(changes = this.changes()): boolean {
         return [changes.variableChanges, changes.globalVariableChanges, changes.messageSwipeVariableChanges, changes.messageVariableInitializationChanges].some(value => Object.keys(value).length > 0)
             || !_.isEqual(changes.templateInjections, this.input.templateInjections ?? [])
             || !_.isEqual(changes.templateActivations, this.input.templateActivations ?? []);
@@ -1176,11 +1210,21 @@ export class TemplateRuntime {
     acceptChanges(): void {
         const changes = this.changes();
         this.synchronizedSources = undefined;
-        this.input = { ...this.input, initialGlobalVariables: structuredClone(this.globals), initialLocalVariables: structuredClone(this.localVariables),
-            initialMessageVariables: { ...this.input.initialMessageVariables, ...structuredClone(changes.messageVariableChanges) },
+        const previous = this.input;
+        this.input = { ...previous, initialGlobalVariables: structuredClone(this.globals), initialLocalVariables: structuredClone(this.localVariables),
+            initialMessageVariables: { ...previous.initialMessageVariables, ...structuredClone(changes.messageVariableChanges) },
             templateInjections: structuredClone(changes.templateInjections), templateActivations: structuredClone(changes.templateActivations),
-            messages: this.input.messages.map(node => ({ ...node, extra: { ...node.extra, swipeVariables: structuredClone(this.swipeVariables[node.id] ?? {}),
-                tipsy_template_variables_initialized: { ...this.initializedSwipes[node.id] } } })) };
+            messages: previous.messages.map(node => {
+                const before = node.extra?.swipeVariables as Record<string, Record<string, unknown>> | undefined;
+                const updated = changes.messageSwipeVariableChanges[node.id];
+                // The input baseline is already detached from the mutable author values.
+                const swipeVariables = Object.fromEntries(Object.entries(this.swipeVariables[node.id] ?? {}).map(([swipe, value]) => {
+                    const baseline = Number(swipe) === node.activeSwipeIndex && Object.hasOwn(previous.initialMessageVariables ?? {}, node.id)
+                        ? previous.initialMessageVariables![node.id] : before?.[swipe];
+                    return [swipe, updated && Object.hasOwn(updated, swipe) ? structuredClone(value) : baseline ?? structuredClone(value)];
+                }));
+                return { ...node, extra: { ...node.extra, swipeVariables, tipsy_template_variables_initialized: { ...this.initializedSwipes[node.id] } } };
+            }) };
         for (const value of [this.variableChanges, this.globalChanges, this.messageChanges, this.messageSwipeChanges]) replaceObject(value);
     }
     finishTransaction(): void {

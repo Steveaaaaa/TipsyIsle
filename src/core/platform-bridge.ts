@@ -81,6 +81,7 @@ export interface StreamCompletionRequest {
     archiveResponse?: boolean;
     onResponseData?: () => void;
     onRequestBudget?: (used: number, limit: number) => void;
+    onModelDispatch?: () => void;
     prepareAndroidDraft?: import('./android-generation').PrepareDraft;
 }
 export type CompletionRequestPart =
@@ -245,7 +246,7 @@ async function requestChatCompletion(req: StreamCompletionRequest, gateway: bool
         headers,
         body: JSON.stringify(!include ? bodyPayload : gateway ? {...bodyPayload,includeBody:{...req.includeBody,stream_options:{include_usage:true}}} : {...bodyPayload,stream_options:{include_usage:true}}),
         signal: req.signal,
-    }, false, true, req.prepareAndroidDraft),req.signal);
+    }, false, true, req.prepareAndroidDraft, req.onModelDispatch),req.signal);
 }
 
 function extractBalancedJsonObjects(buffer: string, inArray: boolean, arrayStarted: boolean): {
@@ -626,12 +627,39 @@ async function readNativeChunked(key: string): Promise<any> {
     }
     return parts.length ? JSON.parse(parts.join('')) : null;
 }
-async function writeNativeChunked(values: Record<string, unknown>): Promise<void> {
+
+export interface SnapshotSaveTiming {
+    prepareMs: number;
+    queueMs: number;
+    encodeMs: number;
+    writeMs: number;
+    records: number;
+    native?: { calls: number; invokeMs: number; measuredCalls: number; nativeMs: number; sqliteMs: number; valueBytes: number };
+}
+
+async function writeNativeChunked(values: Record<string, unknown>, timing?: SnapshotSaveTiming): Promise<void> {
     const invoke = window.__TAURI_INTERNALS__!.invoke;
     const transaction = [...crypto.getRandomValues(new Uint8Array(12))].map(value => value.toString(16).padStart(2, '0')).join('');
     let batch: Record<string, unknown> = {};
     let size = 0;
-    const send = (commit: boolean) => invoke('tipsy_kv_set_many', { values: batch, transaction, commit }).then(() => { batch = {}; size = 0; });
+    const native = timing && (timing.native = { calls: 0, invokeMs: 0, measuredCalls: 0, nativeMs: 0, sqliteMs: 0, valueBytes: 0 });
+    const send = async (commit: boolean) => {
+        const at = native ? performance.now() : 0;
+        const result = await invoke<{ nativeMs: number; sqliteMs: number; valueBytes: number } | null>('tipsy_kv_set_many',
+            { values: batch, transaction, commit, ...(native && { measure: true }) });
+        if (native) {
+            native.calls++;
+            native.invokeMs += performance.now() - at;
+            if (result && [result.nativeMs, result.sqliteMs, result.valueBytes].every(value => Number.isFinite(value) && value >= 0)) {
+                native.measuredCalls++;
+                native.nativeMs += result.nativeMs;
+                native.sqliteMs += result.sqliteMs;
+                native.valueBytes += result.valueBytes;
+            }
+        }
+        batch = {};
+        size = 0;
+    };
     try {
         for (const [key, value] of Object.entries(values)) {
             const length = JSON.stringify(value)?.length ?? 0;
@@ -646,51 +674,73 @@ async function writeNativeChunked(values: Record<string, unknown>): Promise<void
     }
 }
 
-export const platformStorage = {
-    async loadSnapshot<T>(collection: string, fallback: T): Promise<T> {
-        // A previous save failure is reported to its caller. It must not prevent a
-        // subsequent explicit reload/recovery from reading the last durable state.
-        const task = storageQueue.catch(() => {}).then(async () => {
+function readSnapshots<T extends Record<string, unknown>>(fallbacks: T): Promise<T> {
+    const keys = Object.keys(fallbacks);
+    if (!keys.length) return Promise.resolve({ ...fallbacks });
+    const task = storageQueue.catch(() => {}).then(async () => {
         const flavor = await detectRuntimeFlavor();
         let offlineBundle: Record<string, unknown> | null | undefined;
         const read = async (key: string): Promise<any> => {
-        if (flavor === 'tauri-native' && window.__TAURI_INTERNALS__?.invoke) {
-            return readNativeChunked(key);
-        } else if (flavor === 'local-gateway') {
-            return readGatewaySnapshot(key);
-        }
-        if (offlineBundle === undefined) {
-            const bundled = globalThis.localStorage?.getItem(SNAPSHOT_ENVELOPE);
-            if (bundled) {
-                const snapshots = JSON.parse(bundled).snapshots;
-                if (!snapshots || typeof snapshots !== 'object') throw new Error('保存的快照集合无效');
-                offlineBundle = snapshots;
-            } else offlineBundle = null;
-        }
-        if (offlineBundle) return offlineBundle[key];
-        const raw = globalThis.localStorage?.getItem(`${LS_PREFIX}${key}`);
-        return raw ? JSON.parse(raw) : null;
+            if (flavor === 'tauri-native' && window.__TAURI_INTERNALS__?.invoke) {
+                return readNativeChunked(key);
+            } else if (flavor === 'local-gateway') {
+                return readGatewaySnapshot(key);
+            }
+            if (offlineBundle === undefined) {
+                const bundled = globalThis.localStorage?.getItem(SNAPSHOT_ENVELOPE);
+                if (bundled) {
+                    const snapshots = JSON.parse(bundled).snapshots;
+                    if (!snapshots || typeof snapshots !== 'object') throw new Error('保存的快照集合无效');
+                    offlineBundle = snapshots;
+                } else offlineBundle = null;
+            }
+            if (offlineBundle) return offlineBundle[key];
+            const raw = globalThis.localStorage?.getItem(`${LS_PREFIX}${key}`);
+            return raw ? JSON.parse(raw) : null;
         };
-        const value = await read(collection);
         const readMany = async (keys: string[]): Promise<Record<string, any>> => {
             if (flavor === 'tauri-native' && window.__TAURI_INTERNALS__?.invoke) {
-                const { values, oversized } = await window.__TAURI_INTERNALS__.invoke<{ values: Record<string, any>; oversized: string[] }>('tipsy_kv_get', { keys });
+                type Batch = { values: Record<string, any>; oversized: string[] };
+                const compress = typeof DecompressionStream === 'function' && /Android/i.test(navigator.userAgent);
+                const reply = await window.__TAURI_INTERNALS__.invoke<Batch | { gzip: string }>('tipsy_kv_get', { keys, compress });
+                let batch: Batch;
+                if ('gzip' in reply) {
+                    const text = atob(reply.gzip);
+                    const bytes = new Uint8Array(text.length);
+                    for (let i = 0; i < bytes.length; i++) bytes[i] = text.charCodeAt(i);
+                    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+                    batch = await new Response(stream).json();
+                } else batch = reply;
+                const { values, oversized } = batch;
                 for (const key of oversized) values[key] = await readNativeChunked(key);
                 return values;
             }
             if (flavor === 'local-gateway') {
                 const response = await fetch('/api/tipsy-isle/kv-batch', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys }),
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keys, compress: true }),
                 });
                 if (!response.ok) throw new Error(`批量读取资源失败 (${response.status})，请重启本地网关`);
                 return (await response.json()).values;
             }
             return Object.fromEntries(await Promise.all(keys.map(async key => [key, await read(key)])));
         };
-        return value == null ? fallback : await decodeSnapshot(value, read, readMany, collection) as T;
-        });
-        storageQueue = task.then(() => {}, () => {});
-        return task;
+        const parallelReads = flavor === 'local-gateway' || flavor === 'tauri-native' && /Android/i.test(navigator.userAgent) ? 3 : 1;
+        const roots = keys.length === 1 ? { [keys[0]]: await read(keys[0]) } : await readMany(keys);
+        const result = { ...fallbacks };
+        for (const key of keys as Array<keyof T & string>) {
+            if (roots[key] != null) result[key] = await decodeSnapshot(roots[key], read, readMany, key, parallelReads,
+                flavor === 'local-gateway' || flavor === 'tauri-native' && !!window.__TAURI_INTERNALS__?.invoke);
+        }
+        return result;
+    });
+    storageQueue = task.then(() => {}, () => {});
+    return task;
+}
+
+export const platformStorage = {
+    loadSnapshots: readSnapshots,
+    async loadSnapshot<T>(collection: string, fallback: T): Promise<T> {
+        return (await readSnapshots({ [collection]: fallback }))[collection];
     },
 
     async saveSnapshot<T>(collection: string, value: T): Promise<void> {
@@ -698,20 +748,29 @@ export const platformStorage = {
     },
 
     /** Serialize related snapshots at invocation and persist them in one transaction. */
-    async saveSnapshots(snapshots: Record<string, unknown>, track = true, prepare?: SnapshotHook, parkedChat?: string): Promise<void> {
+    async saveSnapshots(snapshots: Record<string, unknown>, track = true, prepare?: SnapshotHook, parkedChat?: string, timing?: SnapshotSaveTiming): Promise<void> {
+        const inputAt = timing ? performance.now() : 0;
         const entries = Object.entries(snapshots);
         if (!entries.length) return;
         if (entries.some(([key, value]) => !key || ['__proto__', 'prototype', 'constructor'].includes(key) || value === undefined)) throw new Error('快照集合名称或值无效');
         const original = Object.fromEntries(entries.map(([key, value]) => [key,
             key === SYNC_KEY ? copySyncState(value as SyncState) : usesImmutableStorySnapshot(key) ? value : structuredClone(value)]));
+        const queuedAt = timing ? performance.now() : 0;
+        if (timing) timing.prepareMs += queuedAt - inputAt;
         const task = storageQueue.catch(() => {}).then(async () => {
+            const prepareAt = timing ? performance.now() : 0;
+            if (timing) timing.queueMs += prepareAt - queuedAt;
             const hook = prepare ? await prepare(original, snapshots) : track && snapshotHook ? await snapshotHook(original, snapshots) : undefined;
             const local = localSnapshotHook?.(snapshots, track, parkedChat);
+            const encodeAt = timing ? performance.now() : 0;
+            if (timing) timing.prepareMs += encodeAt - prepareAt;
             const encoded = await encodeSnapshots({ ...original, ...hook?.values, ...local?.values }, { ...snapshots, ...hook?.values, ...local?.values });
             const values = encoded.writes;
+            const writeAt = timing ? performance.now() : 0;
+            if (timing) { timing.encodeMs += writeAt - encodeAt; timing.records = Object.keys(values).length; }
             const flavor = await detectRuntimeFlavor();
             if (flavor === 'tauri-native' && window.__TAURI_INTERNALS__?.invoke) {
-                await writeNativeChunked(values);
+                await writeNativeChunked(values, timing);
             } else if (flavor === 'local-gateway') {
                 const response = await fetch('/api/tipsy-isle/kv-batch', {
                     method: 'PUT', headers: { 'Content-Type': 'application/json' },
@@ -724,6 +783,7 @@ export const platformStorage = {
                 const snapshots = previous ? JSON.parse(previous).snapshots : {};
                 globalThis.localStorage.setItem(SNAPSHOT_ENVELOPE, JSON.stringify({ version: 1, snapshots: { ...snapshots, ...values } }));
             }
+            if (timing) timing.writeMs += performance.now() - writeAt;
             encoded.committed(); hook?.committed(); local?.committed();
         });
         storageQueue = task;

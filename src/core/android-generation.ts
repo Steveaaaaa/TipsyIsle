@@ -29,7 +29,7 @@ export function holdGeneration(kind: 'story' | 'image') {
 
 export type PrepareDraft = (id: string) => Promise<boolean>;
 
-export async function bufferedModelFetch(url: string, init: RequestInit, prepareDraft?: PrepareDraft): Promise<Response> {
+export async function bufferedModelFetch(url: string, init: RequestInit, prepareDraft?: PrepareDraft, onDispatch?: () => void): Promise<Response> {
     const invoke = window.__TAURI_INTERNALS__!.invoke;
     const id = crypto.randomUUID(), signal = init.signal;
     signal?.throwIfAborted();
@@ -57,6 +57,7 @@ export async function bufferedModelFetch(url: string, init: RequestInit, prepare
     try {
         const retain = prepareDraft ? await prepareDraft(id) : false;
         signal?.throwIfAborted();
+        onDispatch?.();
         const head = await invoke<{ status: number; mime: string }>('tipsy_stream_start', { id, url, method: init.method ?? 'GET', follow: !init.redirect || init.redirect === 'follow', retain, headers: Object.fromEntries(headers), body, multipart });
         if (signal?.aborted) { closeNative(); signal.throwIfAborted(); }
         if ([204, 205, 304].includes(head.status)) { close(); return new Response(null, { status: head.status }); }

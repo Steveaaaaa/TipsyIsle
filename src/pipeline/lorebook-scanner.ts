@@ -152,6 +152,7 @@ export interface LorebookScanOptions {
     extraScanText?: Partial<Record<'matchPersonaDescription' | 'matchCharacterDescription' | 'matchCharacterPersonality' | 'matchCharacterDepthPrompt' | 'matchScenario' | 'matchCreatorNotes', string>>;
     tokenBudget?: number;
     countTokens?: (text: string) => number;
+    createBudgetCounter?: () => (text: string) => number;
     minActivations?: number;
     maxScanDepth?: number;
     recursive?: boolean;
@@ -218,9 +219,11 @@ export async function scanLorebooks(options: LorebookScanOptions): Promise<Loreb
     };
     const extraFor = (entry: NormalizedLorebookEntry) => Object.entries(options.extraScanText ?? {})
         .filter(([key, value]) => value && entry[key as keyof NormalizedLorebookEntry]).map(([, value]) => value).join('\n');
-    const seedText = `${options.currentMessageCount}\n${options.recentMessagesText.join('\n')}\n${(options.additionalScanText ?? []).join('\n')}`;
     let seed = 2166136261;
-    for (let i = 0; i < seedText.length; i++) seed = Math.imul(seed ^ seedText.charCodeAt(i), 16777619);
+    if (options.preview) {
+        const seedText = `${options.currentMessageCount}\n${options.recentMessagesText.join('\n')}\n${(options.additionalScanText ?? []).join('\n')}`;
+        for (let i = 0; i < seedText.length; i++) seed = Math.imul(seed ^ seedText.charCodeAt(i), 16777619);
+    }
     // Stable per input: previews do not reroll activation or extend timers.
     const randomFor = (key: string): number => {
         if (!options.preview) return Math.random();
@@ -283,11 +286,13 @@ export async function scanLorebooks(options: LorebookScanOptions): Promise<Loreb
                 if (state === worldInfoScanState.RECURSION && (entry.excludeRecursion || book?.recursiveScanning === false)) continue;
                 if (book?.maxRecursionSteps && loops > book.maxRecursionSteps) continue;
             }
-            const text = textFor(entry), matches = matchesFor(text);
             const external = options.externalActivationKeys?.has(key);
-            const matchedKeys = forced ? ['[强制激活]'] : sticky ? ['[黏性持续 Sticky]'] : external ? ['[外部激活]'] : entry.constant ? ['[常驻 Constant]']
-                : entry.keys.filter(keyword => testSingleKey(keyword, text, matches, entry));
-            if (!matchedKeys.length || !forced && !sticky && !external && !entry.constant && !checkSecondaryLogic(entry, text, matches)) continue;
+            let matchedKeys = forced ? ['[强制激活]'] : sticky ? ['[黏性持续 Sticky]'] : external ? ['[外部激活]'] : entry.constant ? ['[常驻 Constant]'] : [];
+            if (!matchedKeys.length) {
+                const text = textFor(entry), matches = matchesFor(text);
+                matchedKeys = entry.keys.filter(keyword => testSingleKey(keyword, text, matches, entry));
+                if (!matchedKeys.length || !checkSecondaryLogic(entry, text, matches)) continue;
+            }
             hitByKey.set(key, { world: entry.world, uid: entry.uid, comment: entry.comment, matchedKeys, recursionLevel: loops - 1,
                 reason: sticky ? 'sticky' : forced || entry.constant ? 'constant' : state === worldInfoScanState.RECURSION ? 'recursion' : 'keyword' });
             candidates.push(entry);
@@ -326,6 +331,9 @@ export async function scanLorebooks(options: LorebookScanOptions): Promise<Loreb
         const newEntries = candidates.filter(entry => surviving.has(entry));
         const successful: NormalizedLorebookEntry[] = [];
         usedBudget = countTokens(activatedText);
+        // Each candidate extends this round's budget text. Count the whole prefix
+        // exactly without storing every intermediate string in the fragment cache.
+        const countBudget = options.createBudgetCounter?.() ?? countTokens;
         let newContent = '';
         for (const entry of newEntries) {
             if (overflowed && !entry.ignoreBudget) continue;
@@ -337,7 +345,7 @@ export async function scanLorebooks(options: LorebookScanOptions): Promise<Loreb
             const cost = countTokens(entry.content + '\n');
             newContent += entry.content + '\n';
             const bookName = entry.world ?? '', used = usedByBook.get(bookName) ?? 0;
-            if (!entry.ignoreBudget && usedBudget + countTokens(newContent) >= budget) { overflowed = true; continue; }
+            if (!entry.ignoreBudget && usedBudget + countBudget(newContent) >= budget) { overflowed = true; continue; }
             if (!entry.ignoreBudget && used + cost > (settings.get(bookName)?.tokenBudget ?? Infinity)) continue;
             activated.set(publicKey(entry), entry); successful.push(entry);
             usedByBook.set(bookName, used + cost);

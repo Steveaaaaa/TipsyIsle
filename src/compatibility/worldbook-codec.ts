@@ -67,8 +67,8 @@ export function toHelperWorldbookEntry(entry: LorebookEntry): HelperWorldbookEnt
     return result;
 }
 /** Helper exposes editor order, independent of numeric object-key enumeration. */
-export function toHelperWorldbook(book: NormalizedLorebook): HelperWorldbookEntry[] {
-    return _.sortBy(book.entries, entry => entry.rawData?.displayIndex).map(toHelperWorldbookEntry);
+export function toHelperWorldbook(book: NormalizedLorebook, convert = toHelperWorldbookEntry): HelperWorldbookEntry[] {
+    return _.sortBy(book.entries, entry => entry.rawData?.displayIndex).map(convert);
 }
 
 /** Overlay known edits onto each original entry; vendor fields survive helper updates. */

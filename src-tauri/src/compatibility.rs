@@ -64,7 +64,9 @@ pub fn start<R: Runtime>(app: AppHandle<R>) -> Result<CompatibilityHost, Box<dyn
                 }
                 if let Some(asset) = app.asset_resolver().get(path.to_owned()) {
                     let data = if request.method() == &Method::Head { Vec::new() } else { asset.bytes };
-                    let cache_control = if path == "/compat.html" { "no-store" } else { "no-cache" };
+                    let versioned_vue = path.strip_prefix("/assets/vue.global.prod-").and_then(|name| name.strip_suffix(".js"))
+                        .is_some_and(|hash| hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+                    let cache_control = if versioned_vue { "public, max-age=31536000, immutable" } else if path == "/compat.html" { "no-store" } else { "no-cache" };
                     let mut response = Response::from_data(data);
                     for (name, value) in [("Content-Type", asset.mime_type.as_str()),
                         ("Content-Security-Policy", CSP), ("X-Content-Type-Options", "nosniff"),

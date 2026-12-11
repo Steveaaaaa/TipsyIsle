@@ -24,13 +24,13 @@ import { mvuJsonValue } from '../pipeline/mvu-values';
 import { loadMvuInitialVariables, readMvuGreetingVariables } from '../pipeline/initial-variables';
 import { applyMvuSchemaCommands, parseMvuVariables, resolveMvuSchema, type MvuSchemaProvider } from './mvu-schema';
 import { evaluateMacros, extractHtmlSandboxBlocks } from '../pipeline/macro-regex-engine';
-import type { AssemblePromptInput } from '../pipeline/prompt-assembler';
+import { createPromptExecutionTiming, type AssemblePromptInput, type PromptExecutionTiming } from '../pipeline/prompt-assembler';
 import type { AssembledPromptResult } from '../types';
 import { placeholderPromptDefaultOrder, type CardScript, type CompatSnapshot, type CompatSnapshotDelta, type RuntimeDiagnostic, type VariableWrite, type HelperVariableOption, type HelperGenerationConfig, type InterceptedHistoryMessage } from './contracts';
 import { normalizePromptInjection, resolvePromptInjections } from './prompt-injections';
 import { readExtensionVariables, writeExtensionVariables } from './extension-variables';
 import { tavernEvents as events, mvuEvents, canonicalEvent } from './event-contracts';
-import { hostHiddenKey, hostMessageHidden, messageExtra, messageTopLevel } from './chat-message-codec';
+import { hostHiddenKey, hostMessageHidden, messageExtra, messageTopLevel, readMessageExtra, readMessageTopLevel } from './chat-message-codec';
 import { routeMessageDataKey, routeMessageKey, routeMessages } from '../store/route-message-data';
 import { defaultTemplateFeatures, normalizeTemplateFeatures } from '../pipeline/template-features';
 import { ResidentTemplateHost } from './template-host';
@@ -82,16 +82,18 @@ import { createWorldInfoCache, createWorldInfoEntry, deleteWIOriginalDataValue, 
 import { installBaibaiFrameStorage } from './baibai-frame-storage';
 import { baibaiBody, baibaiHash } from './baibai-route';
 import { createChatCompletionService } from './chat-completion-service';
-import type { TemplateAssets } from './template-transport';
+import { applyTemplateHistory, initialTemplateHistory, type TemplateAssets, type TemplateHistory } from './template-transport';
 import { observeReadingActivity } from '../shell/reading-navigation';
 import { swipeId } from '../store/chat-tree';
 import { captureReadingBookmark, isReadingBookmark, readingBookmarkAdjustment, readingSwipeId, trackReadingBookmark, type ReadingBookmark } from '../shell/reading-bookmark';
 import { disposePopups, focusPopup, onPopupVisibility, popupApi } from './popup-runtime';
 
 let transportedTemplateAssets: Partial<TemplateAssets> = {};
+let transportedTemplateHistory: TemplateHistory | undefined;
 
 // This entry runs on the separate compatibility origin. Only public model metadata crosses it, never stored credentials.
 const outer = window.parent;
+let requestPort: MessagePort | undefined;
 const crossOriginAncestors = new Set<unknown>();
 for (const candidate of [outer, window.top]) {
     if (!candidate || candidate === window) continue;
@@ -256,14 +258,15 @@ function reportStartupFailure(bindingToken: string, error: unknown) {
 }
 let pipelineWorker: Worker | undefined;
 let pipelineSequence = 0;
-const pipelineJobs = new Map<number, { resolve(result: AssembledPromptResult): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
-function assemblePrompt(input: AssemblePromptInput): Promise<AssembledPromptResult> {
+const pipelineJobs = new Map<number, { resolve(result: AssembledPromptResult): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout>; timing?: PromptExecutionTiming }>();
+function assemblePrompt(input: AssemblePromptInput, timing?: PromptExecutionTiming): Promise<AssembledPromptResult> {
     if (!pipelineWorker) {
         pipelineWorker = new Worker(new URL('../pipeline/prompt-pipeline.worker.ts', import.meta.url), { type: 'module' });
         pipelineWorker.onmessage = event => {
             const data = event.data; const job = pipelineJobs.get(data.id);
             if (!job) return;
             clearTimeout(job.timer); pipelineJobs.delete(data.id);
+            if (data.timing && job.timing) Object.assign(job.timing, data.timing);
             if (data.error) job.reject(new Error(data.error)); else job.resolve(data.result);
         };
         pipelineWorker.onerror = () => stopPipeline(new Error('隔离模板计算线程意外停止'));
@@ -271,8 +274,8 @@ function assemblePrompt(input: AssemblePromptInput): Promise<AssembledPromptResu
     return new Promise((resolve, reject) => {
         const id = ++pipelineSequence;
         const timer = setTimeout(() => stopPipeline(new Error('模板执行超过 20 秒，已终止计算线程')), 20000);
-        pipelineJobs.set(id, { resolve, reject, timer });
-        try { pipelineWorker!.postMessage({ id, input }); }
+        pipelineJobs.set(id, { resolve, reject, timer, timing });
+        try { pipelineWorker!.postMessage({ id, input, measure: !!timing }); }
         catch (error) { clearTimeout(timer); pipelineJobs.delete(id); reject(error instanceof Error ? error : new Error(String(error))); }
     });
 }
@@ -472,6 +475,8 @@ function registerVariableSchema(value: z.ZodType<any>, options: { type: string }
     variableSchemas.set(options.type, { schema: value, owner });
 }
 const rows = new Map<string, { element: HTMLElement; content: string; swipe: number; incomplete: boolean; identity: string; avatar?: string }>();
+let finalReplyRender: { id: string; floor: number; startedAt: number; token: string; branchEpoch: number; mountMs?: number; scheduled?: boolean; created: number; removed: number } | undefined;
+const frameLifecycle = new WeakMap<HTMLIFrameElement, { created: number; loaded?: number; visible?: number }>();
 let currentFilmToken = '';
 const films = createFilmSurface({
     row: id => rows.get(id)?.element,
@@ -646,16 +651,18 @@ const residentTemplates = new ResidentTemplateHost({
     contextGlobals: runtime => ({ EjsTemplate: templateExports(() => runtime) }),
     idle: () => synchronizeTemplateScopes(),
     fault: error => outer.postMessage({ kind: 'compat:fault', token, message: error.message }, '*'),
-}, async runtime => {
-    const result: AssembledPromptResult = { ...runtime.changes(), messages: [], activatedLorebookEntries: [], nextTimedStates: runtime.input.timedStates ?? {},
+}, async (runtime, changes) => {
+    const result: AssembledPromptResult = { ...changes, messages: [], activatedLorebookEntries: [], nextTimedStates: runtime.input.timedStates ?? {},
         tokenUsage: { system: 0, lorebook: 0, history: 0, total: 0, budgetRemaining: 0 }, droppedHistoryCount: 0 };
     await request('template.commit', { expected: runtime.input, result });
 });
 const templateCallbackOwners = new WeakMap<Window, TemplateRuntime>();
 let templateSaveScheduled = false;
 function synchronizeTemplateScopes(): void {
-    if (snapshot && residentTemplates.isIdle && !residentTemplates.current?.hasChanges()) residentTemplates.current?.synchronizeScopes(
-        { global: snapshot.scopes.global, chat: metadata.variables }, snapshot.messages);
+    const runtime = residentTemplates.current;
+    if (!snapshot || !runtime || !residentTemplates.isIdle) return;
+    const scopes = { global: snapshot.scopes.global, chat: metadata.variables };
+    if (runtime.needsScopeSync(scopes, snapshot.messages) && !runtime.hasChanges()) runtime.synchronizeScopes(scopes, snapshot.messages);
 }
 function scheduleTemplateSave(): void {
     if (!residentTemplates.isIdle || templateSaveScheduled) return;
@@ -724,9 +731,31 @@ function request(method: string, params: Record<string, any> = {}, timeoutMs = 3
             }
             resolve(result);
         } : resolve, reject, timer, timing: timing || undefined });
-        outer.postMessage({ kind: 'compat:request', token, session: snapshot?.session, branchEpoch: snapshot?.branchEpoch ?? 0, id, method, params, settleId: settlementCommandId, measureBook: !!timing }, '*');
+        const packet = { kind: 'compat:request', token, session: snapshot?.session, branchEpoch: snapshot?.branchEpoch ?? 0, id, method, params, settleId: settlementCommandId, measureBook: !!timing };
+        // All calls use one outbound queue, including a read immediately after a write.
+        try {
+            if (requestPort) requestPort.postMessage(packet);
+            else outer.postMessage(packet, '*');
+        } catch (error) {
+            clearTimeout(timer); waiting.delete(id); reject(error);
+        }
     });
     return timing ? response.finally(() => { timing.rpc += performance.now() - start; }) : response;
+}
+function resolveHostReply(data: any) {
+    const job = waiting.get(data.id); if (!job) return;
+    waiting.delete(data.id); clearTimeout(job.timer);
+    if (job.timing && Number.isFinite(data.bookHostMs)) job.timing.hostMs += data.bookHostMs;
+    if (job.timing && data.bookDispatch && Number.isFinite(data.result?.handlerMs) && Number.isFinite(data.result?.queueMs)) {
+        const timing = job.timing, { beforeWriteMs, writeMs, snapshotMs } = data.bookDispatch;
+        timing.profiledWrites++;
+        timing.beforeWriteMs += beforeWriteMs; timing.snapshotMs += snapshotMs;
+        for (const key of ['floorsMs', 'checked', 'refreshed', 'deltaMs'] as const) timing[key] += data.bookDispatch[key];
+        timing.queueMs += data.result.queueMs; timing.handlerMs += data.result.handlerMs;
+        timing.writeTailMs += Math.max(0, writeMs - data.result.queueMs - data.result.handlerMs);
+    }
+    if (data.delta) { if (!transaction) applyDelta(data.delta); else deferredDeltas.push(data.delta); }
+    if (data.error) job.reject(Object.assign(new Error(data.error), { name: data.errorName ?? 'Error' })); else job.resolve(data.result);
 }
 function track<T>(promise: Promise<T>): Promise<T> {
     writes.add(promise);
@@ -1041,18 +1070,19 @@ function applySnapshot(next: CompatSnapshot) {
             _.isEqual(routeMessages(next.chatMetadata)?.[routeMessageKey(node)], routeMessages(previous.chatMetadata)?.[routeMessageKey(node)])) return;
         if (!target || target._id !== node.id) target = chat[index] = { _id: node.id };
         const preserve = old && old.activeSwipeIndex === node.activeSwipeIndex;
-        const oldExtra = preserve ? messageExtra(old, old.activeSwipeIndex, previous.chatMetadata) : undefined;
+        const oldExtra = preserve ? readMessageExtra(old, old.activeSwipeIndex, previous.chatMetadata) : undefined;
         const nextExtra = messageExtra(node, node.activeSwipeIndex, next.chatMetadata);
         const extra = preserve && _.isEqual(oldExtra, nextExtra) ? target.extra ?? nextExtra : nextExtra;
         const swipeVariables = (node.extra?.swipeVariables ?? {}) as Record<string, unknown>;
         const mes = preserve && old.content === node.content ? target.mes ?? node.content : node.content;
         const topLevel = messageTopLevel(node);
-        if (old) for (const key of Object.keys(messageTopLevel(old))) if (!(key in topLevel)) delete target[key];
+        if (old) for (const key of Object.keys(readMessageTopLevel(old))) if (!(key in topLevel)) delete target[key];
         Object.assign(target, topLevel, { name: node.speakerName, role: node.role, mes, message: mes,
             is_user: node.role === 'user', is_system: preserve && hidden === hostMessageHidden(old, previous.chatMetadata) ? target.is_system : hidden, swipe_id: node.activeSwipeIndex,
             swipes: node.swipes.map((s, i) => i === node.activeSwipeIndex ? mes : typeof s === 'string' ? s : s.content), extra,
             swipe_info: node.swipes.map((_, swipe) => ({ extra: messageExtra(node, swipe, next.chatMetadata) })) });
-        target.variables = node.swipes.map((_, swipe) => structuredClone(normalizeMvuVariables((swipeVariables[swipe] ?? {}) as Record<string, unknown>).variables));
+        target.variables = node.swipes.map((_, swipe) => swipe === node.activeSwipeIndex ? undefined
+            : structuredClone(normalizeMvuVariables((swipeVariables[swipe] ?? {}) as Record<string, unknown>).variables));
         target.variables[node.activeSwipeIndex] = structuredClone(normalizeMvuVariables(node.variables).variables);
         target.variables_initialized = node.swipes.map((_, swipe) => !!(node.extra?.tipsy_template_variables_initialized as Record<string, boolean> | undefined)?.[swipe]);
     });
@@ -1090,10 +1120,10 @@ function applySnapshot(next: CompatSnapshot) {
         }
     }
 }
-function applyDelta(delta: CompatSnapshotDelta) {
-    if (!snapshot || delta.session !== snapshot.session && !switchingSession || delta.revision < snapshot.revision) return;
+function applyDelta(delta?: CompatSnapshotDelta) {
+    if (!delta || !snapshot || delta.session !== snapshot.session && !switchingSession || delta.revision < snapshot.revision) return;
     let nextMessages = snapshot.messages;
-    if (delta.messages.length || delta.order.length !== nextMessages.length || delta.order.some((id, index) => id !== nextMessages[index]?.id)) {
+    if (delta.order && (delta.messages.length || delta.order.length !== nextMessages.length || delta.order.some((id, index) => id !== nextMessages[index]?.id))) {
         const messages = new Map(nextMessages.map(m => [m.id, m]));
         delta.messages.forEach(m => messages.set(m.id, m));
         nextMessages = delta.order.map(id => messages.get(id)!);
@@ -1137,7 +1167,7 @@ function saveChatMetadata(withMetadata?: Record<string, unknown>, explicitSave =
             const node = snapshot.messages[index];
             if (!node || node.id !== row._id || node.activeSwipeIndex !== row.swipe_id) return [];
             const mes = typeof row.mes === 'string' && row.mes !== node.content ? row.mes : undefined;
-            const extra = _.isEqual(row.extra, messageExtra(node, node.activeSwipeIndex, snapshot.chatMetadata)) ? undefined : row.extra;
+            const extra = _.isEqual(row.extra, readMessageExtra(node, node.activeSwipeIndex, snapshot.chatMetadata)) ? undefined : row.extra;
             const hidden = Boolean(row.is_system) === hostMessageHidden(node, snapshot.chatMetadata) ? undefined : Boolean(row.is_system);
             const current = row.variables[row.swipe_id];
             const variables = _.isEqual(current, normalizeMvuVariables(node.variables).variables) ? undefined : current;
@@ -1146,12 +1176,12 @@ function saveChatMetadata(withMetadata?: Record<string, unknown>, explicitSave =
             for (let s = 0; s < swipeCount; s++) {
                 const rawSwipe = row.swipe_info?.[s];
                 const swipeExtra = rawSwipe && typeof rawSwipe === 'object' && 'extra' in rawSwipe ? rawSwipe.extra : rawSwipe;
-                if (swipeExtra && typeof swipeExtra === 'object' && !_.isEqual(swipeExtra, messageExtra(node, s, snapshot.chatMetadata))) {
+                if (swipeExtra && typeof swipeExtra === 'object' && !_.isEqual(swipeExtra, readMessageExtra(node, s, snapshot.chatMetadata))) {
                     swipeInfo[s] = structuredClone(swipeExtra);
                 }
             }
             const nextTopLevel = Object.fromEntries(Object.entries(row).filter(([key, value]) => !baseRowKeys.has(key) && value !== undefined));
-            const topLevel = _.isEqual(nextTopLevel, messageTopLevel(node)) ? undefined : nextTopLevel;
+            const topLevel = _.isEqual(nextTopLevel, readMessageTopLevel(node)) ? undefined : nextTopLevel;
             return mes === undefined && extra === undefined && hidden === undefined && variables === undefined && !Object.keys(swipeInfo).length && topLevel === undefined
                 ? []
                 : [{ id: node.id, swipe: row.swipe_id, content: node.content, mes, extra, hidden, variables,
@@ -1904,11 +1934,16 @@ const helper: Record<string, any> = {
             return result;
         }
         const timing = settlementTiming, start = timing ? performance.now() : 0;
-        const changes = next.flatMap((entry, index) => {
+        const changes: Array<{ index: number; uid: number; fields: Record<string, unknown>; removed: string[] }> = [];
+        next.forEach((entry, index) => {
             const previous = entries[index];
-            const fields = Object.fromEntries(Object.entries(entry).filter(([key, value]) => !Object.hasOwn(previous, key) || !_.isEqual(value, previous[key])));
-            const removed = Object.keys(previous).filter(key => !Object.hasOwn(entry, key));
-            return Object.keys(fields).length || removed.length ? [{ index, uid: entry.uid, fields, removed }] : [];
+            let fields: Array<[string, unknown]> | undefined;
+            let removed: string[] | undefined;
+            for (const [key, value] of Object.entries(entry)) {
+                if (!Object.hasOwn(previous, key) || value !== previous[key] && !_.isEqual(value, previous[key])) (fields ??= []).push([key, value]);
+            }
+            for (const key of Object.keys(previous)) if (!Object.hasOwn(entry, key)) (removed ??= []).push(key);
+            if (fields || removed) changes.push({ index, uid: entry.uid, fields: Object.fromEntries(fields ?? []), removed: removed ?? [] });
         });
         if (timing) timing.diff += performance.now() - start;
         const result = await track(request('worldbook.update', { name, changes, options, version }));
@@ -2606,6 +2641,10 @@ function createChild(html: string, floor?: number, script?: CardScript, componen
     if (!script && componentTargets?.length) html += `<script>addEventListener('DOMContentLoaded',()=>{(${observeComponentSizes.toString()})(${safeJson(componentTargets)},values=>parent.__compatMeasureComponents(values))},{once:true});</script>`;
     const frame = document.createElement('iframe');
     frame.className = script ? 'compat-script' : 'compat-message-frame';
+    if (!script) {
+        frameLifecycle.set(frame, { created: performance.now() });
+        if (finalReplyRender && finalReplyRender.floor === floor) finalReplyRender.created++;
+    }
     frame.allowFullscreen = true;
     frame.title = script ? `脚本：${script.name}` : `互动界面 #${floor}`;
     const id = crypto.randomUUID(); frame.dataset.compatChild = id;
@@ -2634,6 +2673,8 @@ function createChild(html: string, floor?: number, script?: CardScript, componen
     if (!script) messageFrames.set(id, frame);
     frame.addEventListener('load', () => {
         if (!frame.getAttribute('srcdoc')) return;
+        const lifecycle = frameLifecycle.get(frame);
+        if (lifecycle) lifecycle.loaded = performance.now();
         loadedMessageFrames.add(frame);
         if (!script) films.scheduleSync();
         scheduleReadingPosition();
@@ -2737,6 +2778,55 @@ async function loadScripts(scripts: CardScript[], bindingToken: string): Promise
 }
 const streamViews = new WeakMap<HTMLElement, StreamingView>();
 const authorLoaders = new WeakMap<HTMLIFrameElement, () => void>();
+const readyAuthorFrames = new WeakSet<HTMLIFrameElement>();
+function replyFrameTiming(frame: HTMLIFrameElement, start: number) {
+    const life = frameLifecycle.get(frame);
+    if (!life || life.visible === undefined || life.loaded === undefined) return null;
+    let domMs = -1, resourcesMs = -1, vueMs = -1, vueBytes = -1;
+    let externalImages = 0, lastImageEndMs = -1;
+    try {
+        const clock = frame.contentWindow?.performance;
+        const navigation = clock?.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+        if (navigation?.domContentLoadedEventEnd && navigation.loadEventStart >= navigation.domContentLoadedEventEnd) {
+            domMs = Math.round(navigation.domContentLoadedEventEnd);
+            resourcesMs = Math.round(navigation.loadEventStart - navigation.domContentLoadedEventEnd);
+        }
+        const vue = clock?.getEntriesByName(new URL(vueBrowserRuntimeUrl, document.baseURI).href, 'resource')[0] as PerformanceResourceTiming | undefined;
+        if (vue) { vueMs = Math.round(vue.duration); vueBytes = vue.transferSize; }
+        for (const resource of (clock?.getEntriesByType('resource') ?? []) as PerformanceResourceTiming[]) {
+            if (resource.initiatorType === 'img' && resource.name.startsWith('https://') && navigation && resource.responseEnd <= navigation.loadEventStart) {
+                externalImages++;
+                lastImageEndMs = Math.max(lastImageEndMs, Math.round(resource.responseEnd));
+            }
+        }
+    } catch { /* An author page can navigate away from our origin. */ }
+    return { startMs: Math.round(life.created - start), loadMs: Math.round(life.loaded - life.created),
+        revealMs: Math.round(life.visible - life.loaded), domMs, resourcesMs, vueMs, vueBytes, externalImages, lastImageEndMs };
+}
+function reportFinalReplyRender() {
+    const reply = finalReplyRender;
+    if (!reply || reply.scheduled || reply.token !== token || reply.branchEpoch !== (snapshot.branchEpoch ?? 0) || !showMessages || document.hidden) return;
+    const node = snapshot.messages[reply.floor];
+    const row = rows.get(reply.id);
+    if (node?.id !== reply.id || node.streamPreview || node.templatePending || !row?.element.isConnected || row.incomplete) return;
+    reply.mountMs ??= performance.now() - reply.startedAt;
+    const frames = [...row.element.querySelectorAll<HTMLIFrameElement>('iframe.compat-message-frame')];
+    if (frames.some(frame => !readyAuthorFrames.has(frame))) return;
+    reply.scheduled = true;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+        reply.scheduled = false;
+        const current = snapshot.messages[reply.floor];
+        if (reply !== finalReplyRender || reply.token !== token || reply.branchEpoch !== (snapshot.branchEpoch ?? 0)) return;
+        if (current !== node || rows.get(reply.id) !== row) { reportFinalReplyRender(); return; }
+        const currentFrames = [...row.element.querySelectorAll<HTMLIFrameElement>('iframe.compat-message-frame')];
+        if (!row.element.isConnected || !showMessages || document.hidden || row.incomplete || currentFrames.some(frame => !readyAuthorFrames.has(frame))) return;
+        finalReplyRender = undefined;
+        outer.postMessage({ kind: 'compat:final-reply-render', token, messageId: reply.id,
+            mountMs: reply.mountMs, readyMs: performance.now() - reply.startedAt, frames: currentFrames.length,
+            created: reply.created, removed: reply.removed,
+            frameTimings: currentFrames.slice(0, 12).map(frame => replyFrameTiming(frame, reply.startedAt)) }, '*');
+    }));
+}
 const deferredAuthorPages = new Map<Element, () => void>();
 const authorPageObserver = new IntersectionObserver(entries => {
     if (!showMessages || !window.innerHeight) return;
@@ -2938,6 +3028,7 @@ function renderMessages(previous?: CompatSnapshot) {
     films.sync();
     restoreReadingPosition();
     scheduleReadingPosition();
+    reportFinalReplyRender();
 }
 type BlockEntry = { key: string; type: 'markdown' | 'html' | 'mixed'; element: HTMLElement; isDeferred?: boolean };
 const bodyBlockEntries = new WeakMap<HTMLElement, BlockEntry[]>();
@@ -3023,7 +3114,13 @@ function reconcileMessageBody(
             const mount = () => {
                 const frame = createChild(block.type === 'mixed' ? renderMixedMessage(block.content) : block.content, node.floor, undefined, node.componentTargets);
                 frame.dataset.blockType = block.type;
-                const loader = mountAuthorLoading(frame, node.componentTargets, () => readingPresentation?.streamLoadingSprite ?? '', () => films.schedule());
+                const loader = mountAuthorLoading(frame, node.componentTargets, () => readingPresentation?.streamLoadingSprite ?? '', () => {
+                    const lifecycle = frameLifecycle.get(frame);
+                    if (lifecycle) lifecycle.visible = performance.now();
+                    readyAuthorFrames.add(frame);
+                    films.schedule();
+                    if (finalReplyRender?.id === node.id) reportFinalReplyRender();
+                });
                 authorLoaders.set(frame, loader.dispose);
                 loader.wrapper.dataset.blockType = block.type;
                 return loader.wrapper;
@@ -3062,6 +3159,7 @@ function disposeElementResources(container: Element) {
     }
     const frames = container.tagName === 'IFRAME' ? [container as HTMLIFrameElement] : [...container.querySelectorAll('iframe')];
     for (const frame of frames) {
+        if (finalReplyRender && frameLifecycle.has(frame) && frame.closest('.mes')?.getAttribute('mesid') === String(finalReplyRender.floor)) finalReplyRender.removed++;
         if (frame.contentWindow) childDisposers.get(frame.contentWindow)?.();
         authorLoaders.get(frame)?.(); authorLoaders.delete(frame);
         if (frame.dataset.compatChild) messageFrames.delete(frame.dataset.compatChild);
@@ -3343,8 +3441,10 @@ async function switchCompatibilitySession(next: CompatSnapshot, scripts: CardScr
     }
     diagnostics.length = 0; document.getElementById('compat-diagnostics')?.remove();
     initialScripts = scripts; reconciledScriptTrees = undefined;
+    const applyAt = performance.now();
     prepareReadingBookmark(bookmark);
     applySnapshot(next);
+    outer.postMessage({ kind: 'compat:init-applied', token: bindingToken, applyMs: performance.now() - applyAt }, '*');
     await loadGallery(next.character.id);
     releaseSessionData();
     await refreshScripts();
@@ -3495,13 +3595,25 @@ window.addEventListener('message', event => {
     }
     if (data.kind === 'compat:ping') { outer.postMessage({ kind: 'compat:hello', documentId }, '*'); return; }
     if (data.kind === 'compat:binding') {
-        if (token !== data.token) transportedTemplateAssets = {};
+        if (token !== data.token) {
+            transportedTemplateAssets = {};
+            transportedTemplateHistory = undefined;
+            requestPort?.close();
+            requestPort = event.ports[0];
+            if (requestPort) requestPort.onmessage = ({ data }) => {
+                if (data?.kind === 'compat:reply' && data.token === token && !data.delta && !data.handoff) {
+                    resolveHostReply(data);
+                }
+            };
+        }
         pendingComposerWrite = undefined;
         token = data.token;
         outer.postMessage({ kind: 'compat:bound', token }, '*');
         return;
     }
     if (data.kind === 'compat:init' && data.token === token) {
+        outer.postMessage({ kind: 'compat:init-received', token }, '*');
+        transportedTemplateHistory = initialTemplateHistory(data.snapshot.messages);
         Object.assign(retainedResources, data.resources);
         // postMessage already cloned changed catalogs. Unchanged catalogs stay
         // resident; switching chats must not copy every imported card again.
@@ -3519,8 +3631,10 @@ window.addEventListener('message', event => {
         // A handshake retry must not restart scripts, but its snapshot is the new
         // delta baseline. Queue it during settlement just like an ordinary delta.
         const next = data.snapshot as CompatSnapshot;
+        const applyAt = performance.now();
         const delta: CompatSnapshotDelta = { ...next, order: next.messages.map(message => message.id) };
         if (transaction) deferredDeltas.push(delta); else applyDelta(delta);
+        outer.postMessage({ kind: 'compat:init-applied', token, applyMs: performance.now() - applyAt, deferred: !!transaction }, '*');
         renderButtons(); publishExtensionMenu();
         if (initialized && !switchingSession) {
             outer.postMessage({ kind: 'compat:ready', token }, '*');
@@ -3537,8 +3651,10 @@ window.addEventListener('message', event => {
         const startupToken = token;
         startupTask = (async () => {
             startupStage('读取角色状态');
+            const startedAt = performance.now();
             prepareReadingBookmark(data.readingBookmark);
             applySnapshot(data.snapshot); initialScripts = data.scripts;
+            outer.postMessage({ kind: 'compat:init-applied', token, applyMs: performance.now() - startedAt }, '*');
             await loadGallery(data.snapshot.character.id);
             startupStage('加载扩展');
             await loadInstalledExtensions();
@@ -3572,6 +3688,9 @@ window.addEventListener('message', event => {
     }
     if (data.token !== token) return;
     if (data.kind === 'compat:native-progress') {
+        if (data.done && snapshot && typeof data.messageId === 'string' && Number.isInteger(data.floor)) {
+            finalReplyRender = { id: data.messageId, floor: data.floor, startedAt: performance.now(), token, branchEpoch: snapshot.branchEpoch ?? 0, created: 0, removed: 0 };
+        }
         // Token observers may start another generation. Never make settlement wait
         // on that observer, or its own settlement command could deadlock this queue.
         emitAndWait(events.STREAM_TOKEN_RECEIVED, data.text);
@@ -3593,17 +3712,24 @@ window.addEventListener('message', event => {
         }
         return;
     }
-    if (data.kind === 'compat:snapshot') { if (!transaction) applyDelta(data.delta); else deferredDeltas.push(data.delta); return; }
+    if (data.kind === 'compat:snapshot') {
+        const startedAt = data.measure ? performance.now() : 0;
+        const deferred = !!transaction;
+        if (deferred) deferredDeltas.push(data.delta); else applyDelta(data.delta);
+        if (data.measure) outer.postMessage({ kind: 'compat:snapshot-timing', token, revision: data.delta.revision, applyMs: performance.now() - startedAt, deferred }, '*');
+        return;
+    }
     if (data.kind === 'compat:reply') {
-        const job = waiting.get(data.id); if (!job) return;
-        waiting.delete(data.id); clearTimeout(job.timer);
+        if (!waiting.has(data.id)) return;
         if (data.handoff) {
             const error = new Error('聊天已切换，旧任务已取消');
-            for (const pending of waiting.values()) { clearTimeout(pending.timer); pending.reject(error); }
-            waiting.clear();
+            for (const [id, pending] of waiting) if (id !== data.id) {
+                clearTimeout(pending.timer); pending.reject(error); waiting.delete(id);
+            }
             chat = [];
             metadata = { variables: {} };
             switchingSession = true;
+            transportedTemplateHistory = undefined;
             try { applyDelta(data.handoff); }
             finally { switchingSession = false; }
             openingSession = snapshot.session;
@@ -3614,17 +3740,7 @@ window.addEventListener('message', event => {
             prepareReadingBookmark(undefined);
             synchronizeTemplateScopes();
         }
-        if (job.timing && Number.isFinite(data.bookHostMs)) job.timing.hostMs += data.bookHostMs;
-        if (job.timing && data.bookDispatch && Number.isFinite(data.result?.handlerMs) && Number.isFinite(data.result?.queueMs)) {
-            const timing = job.timing, { beforeWriteMs, writeMs, snapshotMs } = data.bookDispatch;
-            timing.profiledWrites++;
-            timing.beforeWriteMs += beforeWriteMs; timing.snapshotMs += snapshotMs;
-            for (const key of ['floorsMs', 'checked', 'refreshed', 'deltaMs'] as const) timing[key] += data.bookDispatch[key];
-            timing.queueMs += data.result.queueMs; timing.handlerMs += data.result.handlerMs;
-            timing.writeTailMs += Math.max(0, writeMs - data.result.queueMs - data.result.handlerMs);
-        }
-        if (data.delta) { if (!transaction) applyDelta(data.delta); else deferredDeltas.push(data.delta); }
-        if (data.error) job.reject(Object.assign(new Error(data.error), { name: data.errorName ?? 'Error' })); else job.resolve(data.result);
+        resolveHostReply(data);
         return;
     }
     if (data.kind !== 'compat:command') return;
@@ -3655,32 +3771,56 @@ window.addEventListener('message', event => {
         return;
     }
     if (data.command === 'finishTemplateTask') {
-        try { residentTemplates.finish(data.args[0], data.args[1] === true);
-            if (!transaction) applyDelta(data.delta); else deferredDeltas.push(data.delta);
-            outer.postMessage({ kind: 'compat:result', token, id: data.id, result: {} }, '*'); }
+        try {
+            const measure = data.args[2] === true;
+            const finishAt = measure ? performance.now() : 0;
+            residentTemplates.finish(data.args[0], data.args[1] === true);
+            const applyAt = measure ? performance.now() : 0;
+            const deferred = !!transaction;
+            if (!deferred) applyDelta(data.delta); else deferredDeltas.push(data.delta);
+            const result = measure ? { templateFinishTiming: { finishMs: applyAt - finishAt, applyDeltaMs: performance.now() - applyAt, deferred } } : {};
+            outer.postMessage({ kind: 'compat:result', token, id: data.id, result }, '*');
+        }
         catch (error) { outer.postMessage({ kind: 'compat:result', token, id: data.id, error: String(error) }, '*'); }
         return;
     }
     // Author event handlers can await generate(); its prompt Worker must not wait behind that same event.
     if (data.command === 'assemblePrompt') {
         void (async () => {
+            const requestId = typeof data.args[1] === 'string' ? data.args[1] : undefined;
+            const startedAt = requestId ? performance.now() : 0;
+            // Keep the transport baseline current even if applying the delta or running this task fails.
+            if (data.templateAssets) Object.assign(transportedTemplateAssets, data.templateAssets);
+            if (data.templateHistory) transportedTemplateHistory = applyTemplateHistory(data.templateHistory, transportedTemplateHistory);
             if (!transaction) applyDelta(data.delta); else deferredDeltas.push(data.delta);
+            const inputAt = requestId ? performance.now() : 0;
             // Preparation errors must reject the command, not escape the event
             // handler and leave the caller waiting until the timeout.
-            if (data.templateAssets) Object.assign(transportedTemplateAssets, data.templateAssets);
             const input = (data.templateAssets ? { ...structuredClone(transportedTemplateAssets), ...data.args[0] } : data.args[0]) as AssemblePromptInput;
+            if (data.templateHistory && transportedTemplateHistory) {
+                // This turn may reconcile text edits from generation hooks. Give it
+                // private rows and swipe arrays; variable buckets are cloned in begin().
+                input.messages = [...transportedTemplateHistory.messages.values()].map(node => ({ ...node, swipes: [...node.swipes] }));
+                input.initialMessageVariables = Object.fromEntries(transportedTemplateHistory.variables);
+            }
+            const inputEnd = requestId ? performance.now() : 0;
             if (switchingSession) await sessionDataReady;
             if (replyToken !== token) throw new Error('模板请求所属聊天已切换');
-            return input.templatePreview ? assemblePrompt(input) : residentTemplates.run(input, input.nativePrompt?.afterScan
-                ? (id, activations, count) => request('nativePlugins.afterScan', { id, activations, count }, 1800) : undefined);
-        })().then(assembled => outer.postMessage({ kind: 'compat:result', token: replyToken, id: data.id, result: { assembled } }, '*'))
+            const timing = requestId ? createPromptExecutionTiming() : undefined;
+            const assembled = await (input.templatePreview ? assemblePrompt(input, timing) : residentTemplates.run(input, input.nativePrompt?.afterScan
+                ? (id, activations, count) => request('nativePlugins.afterScan', { id, activations, count }, 1800) : undefined, timing));
+            return { assembled, ...(timing && { promptTiming: { ...timing, requestId, frameMs: performance.now() - startedAt,
+                applyDeltaMs: inputAt - startedAt, assembleInputMs: inputEnd - inputAt } }) };
+        })().then(result => outer.postMessage({ kind: 'compat:result', token: replyToken, id: data.id, result }, '*'))
             .catch(error => outer.postMessage({ kind: 'compat:result', token: replyToken, id: data.id, error: String(error) }, '*'));
         return;
     }
     if (data.command === 'extensionMenu' || data.command === 'slash' || data.command === 'quickReply' || data.command === 'quickReplyContext' || data.command === 'scriptButton' || data.command === 'event' || data.command === 'settledMessageReceived') {
         // A /trigger may await generation events sent back to this document.
         // Do not hold the event queue while the command awaits those events.
+        const replyEventAt = data.command === 'settledMessageReceived' ? performance.now() : undefined;
         if (!transaction) applyDelta(data.delta); else deferredDeltas.push(data.delta);
+        const dispatchAt = replyEventAt === undefined ? undefined : performance.now();
         const run = data.command === 'extensionMenu' ? Promise.resolve().then(() => {
             const item = extensionActionTargets().find(node => extensionMenuIds.get(node) === data.args[0]);
             if (item instanceof HTMLElement) item.click();
@@ -3689,7 +3829,12 @@ window.addEventListener('message', event => {
             : data.command === 'scriptButton' ? runScriptButton(data.args[0])
             : data.command === 'quickReply' ? quickReplies.api.executeQuickReply(data.args[0], data.args[1])
             : data.command === 'quickReplyContext' ? quickReplies.executeContext(data.args[0], data.args[1], data.args[2]) : runAuthorSlash(data.args[0]);
-        void run.then(pipe => outer.postMessage({ kind: 'compat:result', token: replyToken, id: data.id, result: { pipe } }, '*'), error => {
+        void run.then(pipe => {
+            const replyEventTiming = dispatchAt === undefined ? undefined : {
+                applyDeltaMs: dispatchAt - replyEventAt!, dispatchMs: performance.now() - dispatchAt,
+            };
+            outer.postMessage({ kind: 'compat:result', token: replyToken, id: data.id, result: { pipe, replyEventTiming } }, '*');
+        }, error => {
             diagnostic(data.command, error);
             outer.postMessage({ kind: 'compat:result', token: replyToken, id: data.id, error: error instanceof Error ? error.message : String(error) }, '*');
         });

@@ -7,14 +7,14 @@ import { DEFAULT_RESPONSE_TOKENS } from '../core/generation-defaults';
 import { effectiveContextLimit } from '../pipeline/context-budget';
 import { copyTextToClipboard } from '../core/clipboard';
 import { helperRenderDepth } from './render-settings';
-import { installCompatibilityHost, syncCompatibilityFrame, publishCompatibilityGenerationProgress, commandCompatibilityRuntime } from './runtime-client';
+import { installCompatibilityHost, syncCompatibilityFrame, publishCompatibilityGenerationProgress, commandCompatibilityRuntime, waitForReplyPaint } from './runtime-client';
 import { analyzeMvuReply } from './mvu-extra-analysis';
 import { prepareTokenCounter, type TokenizerSelection } from '../pipeline/token-counter';
 import { extensionCatalog, extensionCatalogStore, requestExtension } from './extension-host';
 import { writeExtensionVariables, validateExtensionVariableId } from './extension-variables';
 import { generateForHelper, stopHelperGeneration, helperModelList, proxyPresetSummaries } from './helper-generation';
 import { worldbookBindings, requestWorldbook, worldinfoSettings } from './worldbook-host';
-import { type CompatSnapshot } from './contracts';
+import type { CompatibilityProjectionTiming, CompatSnapshot } from './contracts';
 import { recordDiagnostic } from '../core/diagnostics';
 import { baibaiBody, baibaiBundleIds, baibaiBundles, baibaiHash, baibaiLeaf, pruneBaibaiSummaries } from './baibai-route';
 import { captureBaibaiVectorContext } from './baibai-vector-context';
@@ -38,13 +38,13 @@ import {
     getWorkspaceScriptTrees, getWorkspaceScripts, replaceWorkspaceScriptTrees,
     readHelperChatArchives, importHelperChat, selectCharacter,
 } from '../store/workspace-store';
-import { getScopedVariables, readScopedVariables, resolveMergedVariables, scopedVariableStore } from '../store/scoped-variable-store';
+import { getScopedVariables, readScopedVariables, resolveMergedVariables, scopedVariableStore, type ScopedBucketMap } from '../store/scoped-variable-store';
 import { executeSlashScript } from '../sandbox/slash-interpreter';
 import { evaluateMacros, regexRuleApplies } from '../pipeline/macro-regex-engine';
 import { globalRegexes } from '../store/global-regex-store';
 import { isInitialVariableEntry } from '../pipeline/initial-variables';
 import { renderBookFlags, renderFeatures, requiresMessageTemplates } from '../store/workspace/render-requirements';
-import { readMessageTemplate } from '../store/workspace/prompt';
+import { readMessageTemplate, readMessageTemplateCacheRevision, type TemplateLifecycleTiming } from '../store/workspace/prompt';
 import { regexCatalog, replaceHostRegexes } from './regex-host';
 import { assetCatalog, requestAsset } from './asset-host';
 import { requestPersona } from './persona-host';
@@ -57,8 +57,8 @@ import { detectRuntimeFlavor } from '../core/platform-bridge';
 import { commitNewChatOpening, startExtensionChat } from '../store/workspace/sessions';
 import { commitWorkspaceMutation } from '../store/workspace/storage';
 import { normalizeChatPayload } from '../pipeline/normalizer';
-import { hostHiddenKey } from './chat-message-codec';
-import type { VariableScopeContext, VariableScopeLevel } from '../types';
+import { compatibilityMessageExtra, hostHiddenKey } from './chat-message-codec';
+import type { ChatMessageNode, VariableScopeContext, VariableScopeLevel } from '../types';
 
 let revision = 0;
 let legacySaveTail: Promise<unknown> = Promise.resolve();
@@ -75,7 +75,7 @@ let personaSources: unknown[] = [];
 let cachedPersonas: CompatSnapshot['personas'] = [];
 let depthSources: unknown[] = [];
 let depthBoundaries: number[] = [];
-const messageCache = new Map<string, { node: unknown; dependencies: unknown[]; bookDependency?: ReturnType<typeof getActiveLorebooks>; value: CompatSnapshot['messages'][number] }>();
+const messageCache = new Map<string, { node: unknown; dependencies: unknown[]; macroSources?: unknown[]; bookDependency?: ReturnType<typeof getActiveLorebooks>; value: CompatSnapshot['messages'][number] }>();
 let summaryCache: { path: ReturnType<typeof getActiveChatMessages>; metadata: NonNullable<CompatSnapshot['chatMetadata']>; value: CompatSnapshot['chatMetadata'] } | undefined;
 function routeMetadata(path: ReturnType<typeof getActiveChatMessages>, metadata: CompatSnapshot['chatMetadata']) {
     if (!metadata?.baibai_book) { summaryCache = undefined; return metadata; }
@@ -96,9 +96,33 @@ function context(): VariableScopeContext {
 let snapshotSources: unknown[] = [];
 let cachedSnapshot: CompatSnapshot | undefined;
 let nativeMenu: NonNullable<CompatSnapshot['nativeMessageMenu']> = [];
-export function workspaceCompatibilitySnapshot(timing?: { floorsMs: number; checked: number; refreshed: number }): CompatSnapshot {
+// The floor walk only reads part of what the snapshot publishes. A worldbook or binding write
+// has to rebuild the snapshot so the frame sees the new resource, but it only has to walk the
+// floors again when something a floor actually displays could have moved.
+let projectionSources: unknown[] = [];
+let projectedMessages: CompatSnapshot['messages'] | undefined;
+let projectedBooks: ReturnType<typeof getActiveLorebooks> | undefined;
+let projectedBookFlags: { required: boolean; document: boolean } | undefined;
+const bookDependentFloors = new Set<number>();
+const macroFloors = new Set<number>();
+let projectedMacroScopes: unknown[] = [];
+let projectedMessageScopes: ScopedBucketMap = {};
+let projectedTree: ChatMessageNode[] | undefined;
+let projectedPath: ChatMessageNode[] | undefined;
+
+function sameRouteTopology(before: ChatMessageNode[], after: ChatMessageNode[]): boolean {
+    return before === after || before.length === after.length && before.every((node, index) => {
+        const next = after[index];
+        return node === next || node.id === next.id && node.floor === next.floor && node.parentId === next.parentId
+            && node.parentSwipeId === next.parentSwipeId && node.branchOrigin === next.branchOrigin
+            && node.activeSwipeIndex === next.activeSwipeIndex && node.swipes.length === next.swipes.length
+            && (node.swipeIds === next.swipeIds || node.swipes.every((_, swipe) => swipeId(node, swipe) === swipeId(next, swipe)));
+    });
+}
+export function workspaceCompatibilitySnapshot(timing?: CompatibilityProjectionTiming): CompatSnapshot {
     const state = workspaceStore.getState();
     const replacing = compatibilityRouteIsReplacingState(state);
+    const templateCacheRevision = readMessageTemplateCacheRevision();
     const sources = [replacing, state.branchEpoch, state.sessionKind, state.streamDisplayModes, state.chatMetadata, state.characters, state.activeCharacterId, state.activeChatId, state.activeLeafId, authorMessageRevision(state.messages),
         state.presets, state.activePresetId, state.inUsePreset, state.lorebooks, state.activeLorebookIds,
         state.characterWorldbookBindings, state.chatWorldbookBindings, state.userName, state.personas, state.activePersonaId, state.storyPersona, state.storyCharacter, state.storyWorldbooks, state.storyCharacterBinding,
@@ -140,42 +164,100 @@ export function workspaceCompatibilitySnapshot(timing?: { floorsMs: number; chec
             .filter(depth => depth > 0))].sort((left, right) => left - right);
     }
     const renderRequired = state.sessionKind !== 'free' && requiresMessageTemplates(false);
-    const renderDepth = renderFeatures().depth_limit, renderDocument = renderBookFlags().document;
+    const renderDepth = renderFeatures().depth_limit, bookFlags = renderBookFlags(), renderDocument = bookFlags.document;
+    // Use the active card and preset so changes elsewhere in the catalog can reuse the projection.
+    const projection = [state.sessionKind, state.streamDisplayModes, state.chatMetadata, state.activeChatId, state.activeLeafId, state.branchEpoch,
+        card, preset, state.activePresetId, globalRules, state.userName, renderRequired, renderDepth,
+        state.isGenerating, state.helperGenerationCount, state.templateRenderRevision, templateCacheRevision, !!state.streamingReasoning, state.nativeToolPreview, variableState.extension.EjsTemplate];
+    const macroScopes = [variableState.global, readScopedVariables('preset', { presetId: preset.id }),
+        readScopedVariables('character', { characterId: card.id }), readScopedVariables('chat', ctx)];
+    const macroScopesChanged = macroScopes.some((value, index) => value !== projectedMacroScopes[index]);
+    // The template cache also changes during a render pass and on a runtime disconnect.
+    const projectionIsCurrent = projectedTree && projectedPath && projection.every((value, index) => value === projectionSources[index])
+        && projectedBookFlags?.required === bookFlags.required && projectedBookFlags.document === bookFlags.document
+        && sameRouteTopology(projectedTree, state.messages)
+        && (projectedPath === activeMessages || projectedPath.length === activeMessages.length && projectedPath.every((node, index) => node.id === activeMessages[index].id));
     const floorsAt = timing ? performance.now() : 0;
-    const messages = activeMessages.map(node => {
+    const checkedBefore = timing?.checked;
+    const projectMessage = (node: typeof activeMessages[number], index: number) => {
+        if (timing) timing.checked++;
         const content = routeContent(node, state.chatMetadata);
-        const routeCount = routesAt(state.messages, node.id).length;
+        const routeCount = projectionIsCurrent
+            ? projectedMessages![index].routeCount! : routesAt(state.messages, node.id).length;
         const depth = activeMessages.length - 1 - node.floor;
         const boundary = depthBoundaries.findIndex(value => value > depth);
-        const dependencies = [routeCount, variableState.global, variableState.preset[state.activePresetId], variableState.character[card.id], variableState.chat[state.activeChatId], variableState.message[node.id],
+        const dependencies = [routeCount,
             card, preset, globalRules, variableState.extension.EjsTemplate, renderRequired && (renderDepth < 0 || depth <= renderDepth), renderDocument && (renderDepth < 0 || depth <= renderDepth),
             state.sessionKind, readMessageTemplate(node.id),
             state.streamDisplayModes[card.id], state.userName, state.activeChatId, boundary, state.templateRenderRevision,
             !!node.extra?.tipsy_generation_incomplete && (state.isGenerating || state.helperGenerationCount > 0),
             !node.content.trim() && !!state.streamingReasoning, state.nativeToolPreview?.id === node.id ? state.nativeToolPreview : undefined, content];
         const old = messageCache.get(node.id);
-        if (old?.node === node && (!old.bookDependency || old.bookDependency === books) && old.dependencies.every((value, i) => value === dependencies[i])) return old.value;
+        const variables = readScopedVariables('message', { ...ctx, messageId: node.id });
+        const macroSources = [...macroScopes, variables];
+        if (old?.node === node && (!old.bookDependency || old.bookDependency === books) && old.dependencies.every((value, i) => value === dependencies[i])
+            && (!old.macroSources || old.macroSources.every((value, i) => value === macroSources[i]))) {
+            if (old.bookDependency) bookDependentFloors.add(index);
+            if (old.macroSources) macroFloors.add(index);
+            if (old.value.variables !== variables) old.value = { ...old.value, variables };
+            return old.value;
+        }
         if (timing) timing.refreshed++;
         let bookDependency: typeof books | undefined;
-        const formatted = formatMessageForDisplay(node, () => { bookDependency = books; });
+        let usesMacros = false;
+        const formatted = formatMessageForDisplay(node, () => { bookDependency = books; usesMacros = true; }, timing && (() => {
+            timing.reusedFormatting = (timing.reusedFormatting ?? 0) + 1;
+        }));
         const templatePending = isMessageTemplatePending(node);
         const streamPreview = getMessageStreamPreview(node);
         if (streamPreview || templatePending) bookDependency = books;
+        if (bookDependency) bookDependentFloors.add(index);
+        if (usesMacros) macroFloors.add(index);
         const componentTargets = streamPreview ? undefined : getMessageComponentTargets(node);
-        const variables = readScopedVariables('message', { ...ctx, messageId: node.id });
         if (old?.node === node && old.value.content === content && old.value.routeCount === routeCount && old.value.formatted === formatted && old.value.templatePending === templatePending && old.value.streamPreview === streamPreview && old.value.componentTargets === componentTargets && old.value.variables === variables) {
             old.dependencies = dependencies;
             old.bookDependency = bookDependency;
+            old.macroSources = usesMacros ? macroSources : undefined;
             return old.value;
         }
         const { volumes, ledgerEntries, sceneArcs, branchStates, branchBases, nativePluginReplies, nativePluginOpeningRoutes, luminaDirections, nativeAttachments, ...publicNode } = node;
-        const value = { ...publicNode, content, routeCount, formatted, templatePending, streamPreview, streamStatus: streamPreview?.status, componentTargets, variables };
-        messageCache.set(node.id, { node, dependencies, bookDependency, value });
+        const value = { ...publicNode, extra: compatibilityMessageExtra(node.extra), content, routeCount, formatted, templatePending, streamPreview, streamStatus: streamPreview?.status, componentTargets, variables };
+        messageCache.set(node.id, { node, dependencies, bookDependency, macroSources: usesMacros ? macroSources : undefined, value });
         return value;
-    });
-    if (timing) { timing.floorsMs += performance.now() - floorsAt; timing.checked += messages.length; }
-    const messageIds = new Set(messages.map(message => message.id));
-    for (const key of messageCache.keys()) if (!messageIds.has(key)) messageCache.delete(key);
+    };
+    let messages = projectedMessages!;
+    if (!projectionIsCurrent) {
+        bookDependentFloors.clear();
+        macroFloors.clear();
+        messages = activeMessages.map(projectMessage);
+        const messageIds = new Set(messages.map(message => message.id));
+        for (const key of messageCache.keys()) if (!messageIds.has(key)) messageCache.delete(key);
+    } else {
+        const affected = new Set(books !== projectedBooks ? bookDependentFloors : undefined);
+        if (macroScopesChanged) for (const index of macroFloors) affected.add(index);
+        if (activeMessages !== projectedPath || variableState.message !== projectedMessageScopes) {
+            for (const [index, node] of activeMessages.entries()) {
+                if (node !== projectedPath![index] || variableState.message[node.id] !== projectedMessageScopes[node.id]) affected.add(index);
+            }
+        }
+        for (const index of affected) {
+            bookDependentFloors.delete(index);
+            macroFloors.delete(index);
+            const result = projectMessage(activeMessages[index]!, index);
+            if (result === messages[index]) continue;
+            if (messages === projectedMessages) messages = messages.slice();
+            messages[index] = result;
+        }
+    }
+    if (timing && timing.checked !== checkedBefore) timing.floorsMs += performance.now() - floorsAt;
+    projectionSources = projection;
+    projectedMessages = messages;
+    projectedBooks = books;
+    projectedBookFlags = { required: bookFlags.required, document: bookFlags.document };
+    projectedMacroScopes = macroScopes;
+    projectedMessageScopes = variableState.message;
+    projectedTree = state.messages;
+    projectedPath = activeMessages;
     const persona = getActivePersona(state);
     if (personaSources[0] !== state.personas || personaSources[1] !== persona) {
         personaSources = [state.personas, persona];
@@ -279,13 +361,26 @@ export function installWorkspaceCompatibility(): void {
                     previousTemplateKey = '';
                     const session = initializedSession, environment = templateEnvironmentRevision;
                     templateRefreshRunning = true;
+                    const startupAt = performance.now();
+                    const timing: TemplateLifecycleTiming = { inputMs: 0, requestMs: 0, commitMs: 0, runs: 0, preloadMs: 0, renderMs: 0 };
+                    let attempts = 0;
                     try {
-                        while (initializedSession === session && environment === templateEnvironmentRevision) {
-                            if (await refreshTemplateLifecycle()) { previousTemplateKey = templateLifecycleKey(); break; }
+                        while (!signal?.aborted && initializedSession === session && environment === templateEnvironmentRevision) {
+                            attempts++;
+                            if (await refreshTemplateLifecycle(timing)) {
+                                if (!signal?.aborted && initializedSession === session && environment === templateEnvironmentRevision) previousTemplateKey = templateLifecycleKey();
+                                break;
+                            }
                             await new Promise(resolve => setTimeout(resolve, 32));
                         }
+                        if (signal?.aborted || initializedSession !== session || environment !== templateEnvironmentRevision) return;
+                        const syncAt = performance.now();
                         syncCompatibilityFrame();
-                    } finally { templateRefreshRunning = false; }
+                        const ms = Math.round;
+                        recordDiagnostic('兼容', '开档模板分解', '成功', { stage: params.startupPass === 'confirm' ? '启动事件后确认' : '兼容页就绪后预载',
+                            elapsedMs: ms(performance.now() - startupAt),
+                            detail: `预载总计 ${ms(timing.preloadMs)} ms（组装输入 ${ms(timing.inputMs)} ms，模板请求 ${ms(timing.requestMs)} ms，提交 ${ms(timing.commitMs)} ms，执行 ${timing.runs} 次）；楼层模板渲染 ${ms(timing.renderMs)} ms；宿主同步 ${ms(performance.now() - syncAt)} ms；检查 ${attempts} 轮` });
+                    } finally { if (environment === templateEnvironmentRevision) templateRefreshRunning = false; }
                     return;
                 }
                 case 'runtime.sync': return undefined;
@@ -469,12 +564,14 @@ export function installWorkspaceCompatibility(): void {
     const schedule = () => {
         if (queued) return;
         queued = true;
-        setTimeout(() => { queued = false; syncCompatibilityFrame(); }, 32);
+        setTimeout(() => { queued = false; syncCompatibilityFrame(true); }, 32);
     };
     const scheduleTemplates = () => {
         if (initializedSession !== workspaceStore.getState().activeChatId || templateRefreshQueued || templateRefreshRunning || workspaceStore.getState().isGenerating) return;
         templateRefreshQueued = true;
-        setTimeout(() => {
+        setTimeout(async () => {
+            const replyPaint = waitForReplyPaint();
+            if (replyPaint) await replyPaint;
             templateRefreshQueued = false;
             if (initializedSession !== workspaceStore.getState().activeChatId || templateRefreshRunning || workspaceStore.getState().isGenerating) return;
             const key = templateLifecycleKey();

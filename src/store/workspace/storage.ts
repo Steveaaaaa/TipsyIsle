@@ -1,4 +1,4 @@
-import { persistRegisteredSnapshots, persistStateTransaction, registerSnapshotSource } from '../persistence';
+import { persistRegisteredSnapshots, persistStateTransaction, registerSnapshotSource, type PersistenceTiming } from '../persistence';
 import { setStatusBanner } from './notice';
 import { batchReactiveUpdates } from '../reactive-store';
 import { rollbackStateChanges } from '../state-rollback';
@@ -23,7 +23,7 @@ export function rollbackWorkspacePublication(before: WorkspaceState, after: Work
 
 /** Roll back only this publication if durable storage rejects it. Immutable store
  * snapshots make later edits distinguishable from the writes being undone. */
-export async function commitWorkspaceMutation(publish: () => void, localExtras?: Record<string, unknown>, nativeOnly = false): Promise<void> {
+export async function commitWorkspaceMutation(publish: () => void, localExtras?: Record<string, unknown>, nativeOnly = false, timing?: PersistenceTiming): Promise<void> {
     let beforeWorkspace = workspaceStore.getState(); let beforeVariables = scopedVariableStore.getState();
     let afterWorkspace = beforeWorkspace; let afterVariables = beforeVariables;
     let published = false;
@@ -40,7 +40,7 @@ export async function commitWorkspaceMutation(publish: () => void, localExtras?:
             rollback(); published = false; throw error;
         }
         afterWorkspace = workspaceStore.getState(); afterVariables = scopedVariableStore.getState();
-    }), rollback, undefined, localExtras);
+    }), rollback, undefined, localExtras, timing);
 }
 
 export function registerWorkspaceSnapshots() {

@@ -66,14 +66,14 @@ export function getMessageStreamPreview(node: ChatMessageNode) {
         parts: preview.document ? (node.content ? [{ id: 'interrupted-content', type: 'reasoning', content: node.content, complete: true, label: '已收到的内容（未完成）' }] : []) : preview.parts };
 }
 
-export function formatMessageForDisplay(node: ChatMessageNode, onRenderMacro?: () => void): string {
+export function formatMessageForDisplay(node: ChatMessageNode, onRenderMacro?: () => void, onReuse?: () => void): string {
     const content = routeContent(node, workspaceStore.getState().chatMetadata);
-    if (content !== node.content) return formatMessageWithoutTemplate({ ...node, content }, onRenderMacro);
+    if (content !== node.content) return formatMessageWithoutTemplate({ ...node, content }, onRenderMacro, onReuse);
     const streaming = getMessageStreamPreview(node);
     if (streaming) return streaming.source;
     const rendered = readMessageTemplate(node.id);
     if (rendered && rendered.content === node.content && rendered.swipe === node.activeSwipeIndex) return rendered.formatted;
-    return formatMessageWithoutTemplate(node, onRenderMacro);
+    return formatMessageWithoutTemplate(node, onRenderMacro, onReuse);
 }
 
 export function isMessageTemplatePending(node: ChatMessageNode): boolean {

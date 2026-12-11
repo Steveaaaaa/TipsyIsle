@@ -1,6 +1,6 @@
 import { useConversationComposer } from './useConversationComposer';
 import { hasActiveSPreset } from '../compatibility/spreset-config';
-import { WorkspaceInspector, type InspectorTab } from './WorkspaceInspector';
+import { WorkspaceInspector, isAssetTab, type InspectorTab } from './WorkspaceInspector';
 import { ConversationComposer } from './ConversationComposer';
 import { ConversationHistory } from './ConversationHistory';
 import { StoryConversationManager, storyConversationId } from './StoryConversationManager';
@@ -198,8 +198,33 @@ export function AdaptiveWorkspaceApp() {
         return () => media.removeEventListener('change', update);
     }, []);
     const inspectorVisible = compactLayout ? mobileTab === 'inspector' : inspectorOpen;
+    // Presets and worldbook are pages of the settings panel, so their edit session
+    // follows the tab instead of a dialog being opened or closed.
+    const worldbookEditResumed = useRef(false);
     useEffect(() => {
-        if (workspaceReady && (inspectorVisible && inspectorTab === 'prompt-tree' || assetDialog?.kind === 'lorebook' && lorebookHitsOpen)) return observePromptInspector();
+        const assetTab = inspectorVisible && isAssetTab(inspectorTab) ? inspectorTab : null;
+        if (!assetTab) return;
+        if (assetTab === 'lorebook') {
+            worldbookEditResumed.current = true;
+            beginWorldbookEditing();
+        }
+        const endAssetEdit = beginSyncAssetEdit();
+        return () => {
+            endAssetEdit();
+            if (assetTab !== 'lorebook') return;
+            worldbookEditResumed.current = false;
+            // React re-running this effect (StrictMode/HMR) keeps the session open;
+            // leaving the page for real closes it, like the old dialog did.
+            queueMicrotask(() => {
+                if (worldbookEditResumed.current) return;
+                setLorebookHitsOpen(false);
+                void runUiAction('同步世界书', finishWorldbookEditing, undefined);
+            });
+        };
+    }, [inspectorTab, inspectorVisible]);
+    useEffect(() => {
+        const lorebookOpen = (assetDialog?.kind === 'lorebook' || inspectorVisible && inspectorTab === 'lorebook') && lorebookHitsOpen;
+        if (workspaceReady && (inspectorVisible && inspectorTab === 'prompt-tree' || lorebookOpen)) return observePromptInspector();
     }, [workspaceReady, inspectorVisible, inspectorTab, lorebookHitsOpen, assetDialog?.kind]);
     const openAppearance = useCallback((mode: 'editor' | 'packages' = 'editor') => {
         if (compactLayout) {
@@ -251,6 +276,7 @@ export function AdaptiveWorkspaceApp() {
         if (deleteSelection && mobileTab === 'characters') { setDeleteSelection(null); return true; }
         if (historyOpen || toolsOpen) { setHistoryOpen(false); setToolsOpen(false); return true; }
         if (mobileTab === 'free') { showHome(); return true; }
+        if (inspectorVisible && isAssetTab(inspectorTab)) { setInspectorTab('schema-settings'); return true; }
         if (inspectorOpen || mobileTab !== 'chat') { closeInspector(); return true; }
         if (reading) { restoreReadingControls(); return true; }
         if (compactLayout && isFree && !homeOpen) { showNightList(); return true; }
@@ -498,6 +524,9 @@ export function AdaptiveWorkspaceApp() {
                     </SettingsDisclosure>
 
     </>;
+    // Same components the library popovers use, mounted as inspector pages.
+    const presetPanel = <WorkspacePresetPanel state={state} assetMenu={assetMenu} openAssetMenu={openAssetMenu} activePreset={activePreset} importing={importing} onImport={() => chooseAssetFile(true)} />;
+    const worldbookPanel = <WorkspaceWorldbookPanel state={state} assetMenu={assetMenu} openAssetMenu={openAssetMenu} activeLorebooks={activeLorebooks} lorebookHitsOpen={lorebookHitsOpen} setLorebookHitsOpen={setLorebookHitsOpen} importing={importing} onImportWorldbook={chooseWorldbookFile} />;
 
     // Keep workspace actions unavailable until persisted state has loaded.
     if (!workspaceReady) return <WorkspaceLoading skin={skin} appName={appName} initializationError={initializationError} onRetry={() => {
@@ -725,9 +754,10 @@ export function AdaptiveWorkspaceApp() {
                 <WorkspaceInspector tab={inspectorTab} onTabChange={setInspectorTab} mobileActive={mobileTab === 'inspector'} visible={inspectorVisible}
                     state={state} activeMessages={activeMessages} activeCharacter={activeCharacter} activePreset={activePreset}
                     hasStory={hasStory} generating={generating} settingsDestination={settingsDestination}
-                    advancedTools={advancedTools} dataTools={dataTools} onOpenPersona={setPersonaAnchor} onReplayGuide={replayGuide}
+                    advancedTools={advancedTools} dataTools={dataTools} presetPanel={presetPanel} worldbookPanel={worldbookPanel}
+                    onOpenPersona={setPersonaAnchor} onReplayGuide={replayGuide}
                     onClose={closeInspector} onOpenAppearance={() => openAppearance('editor')} onOpenAppearancePackages={() => openInspector('theme-studio')}
-                    onOpenAsset={openAsset} onShowCharacters={showLibrary} />
+                    onShowCharacters={showLibrary} />
             </div>
 
             {characterDetails && (() => {

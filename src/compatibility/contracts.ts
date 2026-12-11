@@ -58,7 +58,7 @@ export interface CompatSnapshotDelta {
     mvuSettings: CompatSnapshot['mvuSettings'];
     extensions?: CompatSnapshot['extensions'];
     assembledMessages?: CompatSnapshot['assembledMessages'];
-    order: string[];
+    order?: string[];
     messages: CompatSnapshot['messages'];
     scopes?: Partial<CompatSnapshot['scopes']>;
     worldbooks?: CompatSnapshot['worldbooks'];
@@ -72,6 +72,22 @@ export interface CompatSnapshotDelta {
     personas?: CompatSnapshot['personas'];
     activePersonaId: string | null;
     proxyPresets: CompatSnapshot['proxyPresets'];
+}
+export interface CompatibilityProjectionTiming { floorsMs: number; checked: number; refreshed: number; reusedFormatting?: number }
+export interface CompatibilityDeltaTiming extends CompatibilityProjectionTiming {
+    prepareDeltaMs: number;
+    postMs: number;
+    messages: number;
+    scopes: number;
+}
+export interface CompatibilityPromptDispatchTiming extends CompatibilityDeltaTiming {
+    readyMs: number;
+    prepareAssetsMs: number;
+    assetFields: number;
+}
+export interface CompatibilitySnapshotTiming extends CompatibilityDeltaTiming {
+    revision: number;
+    requestId?: string;
 }
 export interface RuntimeDiagnostic { scriptId: string; name: string; message: string; level: 'error' | 'warning' }
 export interface PromptInjection { id: string; role: 'system' | 'user' | 'assistant'; content: string; position?: 'in_chat' | 'none' | 'in_prompt' | 'before_prompt'; depth?: number; should_scan?: boolean }
@@ -106,11 +122,14 @@ export interface VariableWrite { variables: Record<string, unknown>; option: Hel
 export interface InterceptedHistoryMessage { messageId?: string; role: ChatMessageNode['role']; content: string; speakerName: string }
 export interface RuntimeResult { pipe?: string; variables?: Record<string, unknown>; messageContent?: string; writes?: VariableWrite[]; injections?: PromptInjection[]; generationAborted?: boolean; interceptedHistory?: InterceptedHistoryMessage[]; illustrationPath?: string; diagnostics?: RuntimeDiagnostic[]; assembled?: AssembledPromptResult;
     generationConfig?: HelperGenerationConfig; generationResult?: string | Partial<import('../core/platform-bridge').CompletionResult> & { content: string };
-    spresetRequest?: Record<string, unknown>; spresetOutputPreprocessing?: import('./spreset-config').SPresetOutputPreprocessing; spresetApplied?: boolean; spresetDeletedReasoningEffort?: boolean }
+    spresetRequest?: Record<string, unknown>; spresetOutputPreprocessing?: import('./spreset-config').SPresetOutputPreprocessing; spresetApplied?: boolean; spresetDeletedReasoningEffort?: boolean;
+    promptTiming?: import('../pipeline/prompt-assembler').PromptExecutionTiming & { requestId: string; frameMs: number; applyDeltaMs: number; assembleInputMs: number };
+    templateFinishTiming?: { finishMs: number; applyDeltaMs: number; deferred: boolean };
+    replyEventTiming?: { applyDeltaMs: number; dispatchMs: number } }
 export interface CompatibilityHost {
     session(): string;
     branchEpoch?(): number;
-    snapshot(timing?: { floorsMs: number; checked: number; refreshed: number }): CompatSnapshot;
+    snapshot(timing?: CompatibilityProjectionTiming): CompatSnapshot;
     scripts(): CardScript[];
     request(method: string, params: Record<string, any>, signal?: AbortSignal): unknown | Promise<unknown>;
     diagnostic(diagnostic: RuntimeDiagnostic): void;

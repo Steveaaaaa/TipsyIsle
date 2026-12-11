@@ -15,7 +15,20 @@ import { SettingsPanel } from './SettingsPanel';
 import type { SettingsCategory } from './settings-presentation';
 import { runUiAction } from './workspace-ui-actions';
 
-export type InspectorTab = 'prompt-tree' | 'variables' | 'schema-settings';
+export type InspectorTab = 'prompt-tree' | 'variables' | 'schema-settings' | 'presets' | 'lorebook';
+
+/** Tabs that render an asset workspace instead of the settings form. */
+export function isAssetTab(tab: InspectorTab): tab is 'presets' | 'lorebook' {
+    return tab === 'presets' || tab === 'lorebook';
+}
+
+const inspectorTitles: Record<InspectorTab, string> = {
+    'prompt-tree': '提示词诊断',
+    variables: '变量管理',
+    'schema-settings': '设置与工具',
+    presets: '预设明细',
+    lorebook: '世界书',
+};
 
 function GeminiPromptPreview({ prompt, preset, userName, charName }: {
     prompt: AssembledPromptResult;
@@ -69,19 +82,20 @@ interface WorkspaceInspectorProps {
     settingsDestination: { category: SettingsCategory; revision: number };
     advancedTools: ReactNode;
     dataTools: ReactNode;
+    presetPanel: ReactNode;
+    worldbookPanel: ReactNode;
     onOpenPersona: (anchor: HTMLElement) => void;
     onReplayGuide: () => void;
     onClose: () => void;
     onOpenAppearance: () => void;
     onOpenAppearancePackages: () => void;
-    onOpenAsset: (kind: 'presets' | 'lorebook', anchor: HTMLElement) => void;
     onShowCharacters: () => void;
 }
 
 export function WorkspaceInspector({
     tab, onTabChange, mobileActive, visible, state, activeMessages, activeCharacter, activePreset, hasStory, generating,
-    settingsDestination, advancedTools, dataTools, onOpenPersona, onReplayGuide, onClose, onOpenAppearance,
-    onOpenAppearancePackages, onOpenAsset, onShowCharacters,
+    settingsDestination, advancedTools, dataTools, presetPanel, worldbookPanel, onOpenPersona, onReplayGuide, onClose,
+    onOpenAppearance, onOpenAppearancePackages, onShowCharacters,
 }: WorkspaceInspectorProps) {
     const variableState = scopedVariableStore.useStore();
     const draft = settingsDraftStore.useStore();
@@ -130,7 +144,7 @@ export function WorkspaceInspector({
         >
             <div className="ttm-inspector-heading">
                 <div className="ttm-inspector-heading-title">
-                    <h2 data-ti-type="heading">设置与工具</h2>
+                    <h2 data-ti-type="heading">{inspectorTitles[tab]}</h2>
                     {showMobileSave && (
                         <span className="ttm-settings-header-badge" aria-live="polite">
                             <span className="ttm-settings-dirty-dot" aria-hidden="true" />
@@ -165,15 +179,17 @@ export function WorkspaceInspector({
                 </button>
                 <button
                     type="button"
-                    aria-haspopup="dialog"
-                    onClick={event => onOpenAsset('presets', event.currentTarget)}
+                    className={tab === 'presets' ? 'is-active' : ''}
+                    aria-current={tab === 'presets' ? 'page' : undefined}
+                    onClick={() => onTabChange('presets')}
                 >
                     预设
                 </button>
                 <button
                     type="button"
-                    aria-haspopup="dialog"
-                    onClick={event => onOpenAsset('lorebook', event.currentTarget)}
+                    className={tab === 'lorebook' ? 'is-active' : ''}
+                    aria-current={tab === 'lorebook' ? 'page' : undefined}
+                    onClick={() => onTabChange('lorebook')}
                 >
                     世界书
                 </button>
@@ -187,7 +203,9 @@ export function WorkspaceInspector({
                 </button>
             </nav>
 
-            <div className="ttm-inspector-content" key={tab}>{visible && <>
+            <div className={`ttm-inspector-content${isAssetTab(tab) ? ' is-asset-page' : ''}`} key={tab}>{visible && <>
+                {tab === 'presets' && presetPanel}
+                {tab === 'lorebook' && worldbookPanel}
                 {tab === 'prompt-tree' && !promptInfo && (
                     <p role="status">提示词预览按需计算。<button type="button" className="ttm-mini-btn" onClick={refreshPreview}>刷新预览</button></p>
                 )}
@@ -332,9 +350,9 @@ export function WorkspaceInspector({
 
                 {tab === 'schema-settings' && <SettingsPanel key={settingsDestination.revision} initialCategory={settingsDestination.category} advancedTools={advancedTools} dataTools={dataTools} onOpenPersona={onOpenPersona}
                     onOpenAppearance={onOpenAppearancePackages}
-                    onOpenAssets={(kind, anchor) => {
+                    onOpenAssets={kind => {
                         if (kind === 'characters') onShowCharacters();
-                        else onOpenAsset(kind, anchor);
+                        else onTabChange(kind === 'presets' ? 'presets' : 'lorebook');
                     }} />}
             </>}</div>
         </aside>

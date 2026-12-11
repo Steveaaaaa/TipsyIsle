@@ -2,8 +2,9 @@ import { showNotification } from '../store/notification-store';
 import { compatibilityOrigin } from '../core/native-runtime';
 import { compatibilityDiagnosticStates, diagnosticLabel, diagnosticOperation, recordDiagnostic } from '../core/diagnostics';
 import { sessionResources, sessionSnapshot, type SessionResources } from './session-resources';
-import type { CompatibilityHost, CompatibilityLoadReport, CompatibilityScriptButton, CompatSnapshot, CompatSnapshotDelta, RuntimeResult } from './contracts';
-import { templateAssetFields, type TemplateAssets } from './template-transport';
+import type { CompatibilityHost, CompatibilityLoadReport, CompatibilityScriptButton, CompatSnapshot, CompatSnapshotDelta, CompatibilityDeltaTiming, CompatibilityPromptDispatchTiming, CompatibilitySnapshotTiming, RuntimeResult } from './contracts';
+import { initialTemplateHistory, templateAssetFields, templateAssetGroups, templateHistoryDelta, type TemplateAssets, type TemplateHistory, type TemplateHistoryDelta } from './template-transport';
+import type { AssemblePromptInput } from '../pipeline/prompt-assembler';
 import { compatibilityComposer } from './composer-bridge';
 import { setStoryRuntimeLoading, noteSyncInteraction } from '../core/sync/activity';
 import { mutatesStory, runBranchOperation } from '../store/branch-runtime';
@@ -19,12 +20,17 @@ interface RuntimeEndpoint {
     startupComplete?: boolean;
     transport: Promise<void>; resolveTransport(): void; rejectTransport(error: Error): void;
     ready: Promise<void>; resolveReady?: () => void; rejectReady(error: Error): void;
-    templateAssets?: Partial<TemplateAssets>;
+    templateAssets?: TemplateAssets;
+    templateHistory?: TemplateHistory;
     dispose?: () => void;
     removeListeners?: () => void;
     opening?: { id: string | null; bundles: string[]; committed?: boolean; committing?: boolean; write?: Promise<unknown>; timer: ReturnType<typeof setTimeout> };
     createdBundle?: { routeId: string; hash: string };
     switching?: boolean;
+    snapshotTimings?: Map<number, CompatibilitySnapshotTiming>;
+    promptCommit?: { requestId: string; branchEpoch: number };
+    finalReply?: { id: string; branchEpoch: number; startedAt: number; painted: Promise<void>; release(): void };
+    requestPort?: MessagePort;
 }
 let endpoint: RuntimeEndpoint | undefined;
 const emptyScriptButtons: CompatibilityScriptButton[] = [];
@@ -67,10 +73,24 @@ let sequence = 0;
 const pending = new Map<number, { resolve(value: RuntimeResult): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout>; progress?(): void }>();
 let lastSnapshot: CompatSnapshot | undefined;
 const documentResources = new WeakMap<Window, { documentId: string; resources: SessionResources }>();
+const messageOrders = new WeakMap<CompatSnapshot['messages'], string[]>();
 function deltaSnapshot(forceVariables = false, next = host!.snapshot()): CompatSnapshotDelta {
     const previous = lastSnapshot;
     lastSnapshot = next;
-    const previousMessages = new Set(previous?.messages);
+    let order: string[] | undefined;
+    if (forceVariables || previous?.messages !== next.messages) {
+        order = messageOrders.get(next.messages);
+        if (!order) {
+            order = next.messages.map(message => message.id);
+            messageOrders.set(next.messages, order);
+        }
+    }
+    let messages: CompatSnapshot['messages'] = [];
+    if (forceVariables) messages = next.messages;
+    else if (previous?.messages !== next.messages) {
+        const previousMessages = new Set(previous?.messages);
+        messages = next.messages.filter(message => !previousMessages.has(message));
+    }
     return { session: next.session, revision: next.revision, character: next.character, userName: next.userName,
         generating: next.generating, branchEpoch: next.branchEpoch, routeId: next.routeId, routeReplacing: next.routeReplacing,
         ...(previous?.nativeMessageMenu === next.nativeMessageMenu ? {} : { nativeMessageMenu: next.nativeMessageMenu }),
@@ -81,7 +101,7 @@ function deltaSnapshot(forceVariables = false, next = host!.snapshot()): CompatS
         mvuSettings: next.mvuSettings,
         ...(previous?.extensions === next.extensions ? {} : { extensions: next.extensions }),
         ...(previous?.assembledMessages === next.assembledMessages ? {} : { assembledMessages: next.assembledMessages }),
-        order: next.messages.map(m => m.id), messages: next.messages.filter(message => forceVariables || !previousMessages.has(message)),
+        ...(order && { order }), messages,
         scopes: Object.fromEntries(Object.entries(next.scopes).filter(([scope, value]) => forceVariables || previous?.scopes[scope as keyof CompatSnapshot['scopes']] !== value)),
         ...(forceVariables || previous?.scriptVariables !== next.scriptVariables ? { scriptVariables: next.scriptVariables } : {}),
         ...(forceVariables || previous?.extensionVariables !== next.extensionVariables ? { extensionVariables: next.extensionVariables } : {}),
@@ -147,6 +167,10 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
     let templateStartup: Promise<unknown> = Promise.resolve();
     let startupStage = '等待兼容服务连接';
     let logStage = '等待兼容服务连接';
+    const startupMilestones = new Set<string>();
+    const startupDeadline = performance.now() + 120000;
+    let initialTransfer: { snapshotMs: number; floorsMs: number; checked: number; refreshed: number; reusedFormatting: number; packMs: number; sendMs: number;
+        sendEnd: number; messages: number; resources: number; receivedAt?: number } | undefined;
     const logStartup = diagnosticOperation('兼容', '初始化作者运行环境');
     const stageTimes = new Map<string, number>();
     let stageStart = performance.now();
@@ -173,27 +197,67 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
             window.dispatchEvent(new CustomEvent('tipsy-compatibility-fault', { detail: { session, message } }));
         }
     };
-    let timer = setTimeout(reportStartupTimeout, 30000);
-    const handle = async (event: MessageEvent) => {
-        if (event.source !== win || event.origin !== compatibilityOrigin || endpoint !== binding) return;
-        const data = event.data;
+    let timer: ReturnType<typeof setTimeout>;
+    const renewStartupTimer = () => {
+        clearTimeout(timer);
+        timer = setTimeout(reportStartupTimeout, Math.max(0, Math.min(30000, startupDeadline - performance.now())));
+    };
+    const startupMilestone = (stage: string) => {
+        recordStage(stage);
+        if (startupMilestones.has(stage)) return;
+        startupMilestones.add(stage);
+        renewStartupTimer();
+    };
+    renewStartupTimer();
+    const handle = async (data: any, fromRequestPort = false) => {
+        if (endpoint !== binding) return;
         if (data?.kind === 'compat:hello') {
             if (!host || host.session() !== session || initialized) return;
             initialized = true;
-            recordStage('准备与传递初始状态');
+            startupMilestone('准备与传递初始状态');
             // StrictMode can reconnect the listener without reloading the child document.
-            win.postMessage({ kind: 'compat:binding', token: endpoint.token }, compatibilityOrigin);
-            lastSnapshot = host.snapshot();
+            const channel = typeof MessageChannel === 'undefined' ? undefined : new MessageChannel();
+            if (channel) {
+                binding.requestPort = channel.port1;
+                channel.port1.onmessage = ({ data }) => {
+                    if (data?.kind === 'compat:request') void handle(data, true);
+                };
+            }
+            win.postMessage({ kind: 'compat:binding', token: endpoint.token }, compatibilityOrigin, channel ? [channel.port2] : []);
+            const timing = { floorsMs: 0, checked: 0, refreshed: 0, reusedFormatting: 0 };
+            const snapshotAt = performance.now();
+            lastSnapshot = host.snapshot(timing);
+            const packAt = performance.now();
             const resources = sessionResources(lastSnapshot);
             const cached = documentResources.get(win);
             const previous = cached && cached.documentId === data.documentId ? cached.resources : undefined;
             const changed = Object.fromEntries(Object.entries(resources).filter(([key, value]) => !previous || previous[key as keyof SessionResources] !== value));
-            win.postMessage({ kind: 'compat:init', token: endpoint.token, snapshot: sessionSnapshot(lastSnapshot), resources: changed,
-                scripts: host.scripts(), readingBookmark: readReadingBookmark(session) }, compatibilityOrigin);
+            const packet = { kind: 'compat:init', token: endpoint.token, snapshot: sessionSnapshot(lastSnapshot), resources: changed,
+                scripts: host.scripts(), readingBookmark: readReadingBookmark(session) };
+            const sendAt = performance.now();
+            win.postMessage(packet, compatibilityOrigin);
+            binding.templateHistory = initialTemplateHistory(lastSnapshot.messages);
+            const sendEnd = performance.now();
+            initialTransfer = { ...timing, snapshotMs: packAt - snapshotAt, packMs: sendAt - packAt, sendMs: sendEnd - sendAt, sendEnd,
+                messages: lastSnapshot.messages.length, resources: Object.keys(changed).length };
             documentResources.set(win, { documentId: data.documentId, resources });
             return;
         }
         if (data?.token !== endpoint.token) return;
+        if (data.kind === 'compat:init-received') {
+            if (initialTransfer) initialTransfer.receivedAt ??= performance.now();
+            return;
+        }
+        if (data.kind === 'compat:init-applied') {
+            const transfer = initialTransfer;
+            if (!transfer || !Number.isFinite(data.applyMs) || data.applyMs < 0) return;
+            initialTransfer = undefined;
+            const ms = Math.round;
+            const delivery = transfer.receivedAt === undefined ? '' : `；传递与回执等待 ${ms(transfer.receivedAt - transfer.sendEnd)} ms`;
+            recordDiagnostic('兼容', '初始状态传递分解', '成功', { elapsedMs: ms(performance.now() - transfer.sendEnd + transfer.sendMs + transfer.packMs + transfer.snapshotMs),
+                detail: `宿主构建快照 ${ms(transfer.snapshotMs)} ms（楼层 ${ms(transfer.floorsMs)} ms，检查 ${transfer.checked} 楼次、重建 ${transfer.refreshed} 条楼层记录，其中复用正文格式 ${transfer.reusedFormatting} 楼次）；整理初始消息 ${ms(transfer.packMs)} ms；发送初始消息 ${ms(transfer.sendMs)} ms${delivery}；兼容页${data.deferred ? '入队' : '应用初始状态'} ${ms(data.applyMs)} ms；发送 ${transfer.messages} 条楼层记录、${transfer.resources} 个资料组` });
+            return;
+        }
         if (data.kind === 'compat:reading-bookmark') {
             if (data.session === binding.session && host?.session() === binding.session && isReadingBookmark(data.bookmark)
                 && Array.from(document.querySelectorAll<HTMLIFrameElement>('iframe')).some(frame => frame.contentWindow === win && frame.clientHeight > 0 && frame.clientWidth > 0)) writeReadingBookmark(binding.session, data.bookmark);
@@ -229,7 +293,7 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
             return;
         }
         if (data.kind === 'compat:bound') {
-            recordStage('加载角色资源与脚本');
+            startupMilestone('加载角色资源与脚本');
             startupStage = '读取角色状态'; binding.resolveTransport();
             win.postMessage({ kind: 'compat:composer', token: binding.token, text: compatibilityComposer() }, compatibilityOrigin);
             return;
@@ -237,12 +301,12 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
         if (data.kind === 'compat:stage') {
             if (startupComplete) return;
             startupStage = String(data.stage);
-            if (['读取角色状态', '加载扩展', '作者脚本入口已完成', '初始化 MVU 变量', '生成角色消息界面', '确认故事状态已保存'].includes(startupStage)) recordStage(startupStage);
-            else if (startupStage.startsWith('加载作者脚本：')) recordStage('加载作者脚本');
-            else if (startupStage.startsWith('等待角色页面载入：')) recordStage('等待作者互动界面');
-            else if (startupStage.startsWith('准备故事事件：')) recordStage('触发故事启动事件');
-            else if (startupStage === '等待宿主接口：runtime.startup') recordStage('等待模板就绪');
-            else if (startupStage === '等待宿主接口：story.seal') recordStage('封存并确认保存');
+            if (['读取角色状态', '加载扩展', '作者脚本入口已完成', '初始化 MVU 变量', '生成角色消息界面', '确认故事状态已保存'].includes(startupStage)) startupMilestone(startupStage);
+            else if (startupStage.startsWith('加载作者脚本：')) startupMilestone('加载作者脚本');
+            else if (startupStage.startsWith('等待角色页面载入：')) startupMilestone('等待作者互动界面');
+            else if (startupStage.startsWith('准备故事事件：')) startupMilestone('触发故事启动事件');
+            else if (startupStage === '等待宿主接口：runtime.startup') startupMilestone('等待模板就绪');
+            else if (startupStage === '等待宿主接口：story.seal') startupMilestone('封存并确认保存');
             window.dispatchEvent(new CustomEvent('tipsy-compatibility-stage', { detail: { session, stage: startupStage } }));
             return;
         }
@@ -250,8 +314,7 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
             // Script catalogs also refresh after startup. Their progress must
             // never re-arm the completed session's initialization deadline.
             if (startupComplete) return;
-            clearTimeout(timer);
-            timer = setTimeout(reportStartupTimeout, 30000);
+            renewStartupTimer();
             return;
         }
         if (data.kind === 'compat:ready') {
@@ -259,7 +322,7 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
             const firstReady = binding.resolveReady; binding.resolveReady = undefined;
             firstReady?.();
             if (firstReady) {
-                templateStartup = Promise.resolve(host?.request('runtime.ready', {}));
+                templateStartup = Promise.resolve(host?.request('runtime.ready', { startupPass: 'prewarm' }, binding.lifetime.signal));
                 void templateStartup.catch(() => {});
             }
             return;
@@ -287,8 +350,35 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
             recordDiagnostic('兼容', data.area === 'author' ? '作者互动界面' : '作者运行环境', '失败', { stage: '运行中', code: 'RUNTIME_ERROR' });
             return;
         }
+        if (data.kind === 'compat:snapshot-timing') {
+            const timing = binding.snapshotTimings?.get(data.revision);
+            if (!timing || typeof data.deferred !== 'boolean' || !Number.isFinite(data.applyMs) || data.applyMs < 0) return;
+            binding.snapshotTimings!.delete(data.revision);
+            recordSnapshotTiming(timing, data.applyMs, data.deferred);
+            return;
+        }
         if (data.kind === 'compat:diagnostic') { host?.diagnostic(data.diagnostic); return; }
         if (data.kind === 'compat:settle-start') { pending.get(data.id)?.progress?.(); return; }
+        if (data.kind === 'compat:final-reply-render') {
+            const reply = binding.finalReply;
+            if (!reply || reply.branchEpoch !== binding.branchEpoch || data.messageId !== reply.id ||
+                ![data.mountMs, data.readyMs, data.frames].every(value => Number.isFinite(value) && value >= 0) || data.readyMs < data.mountMs) return;
+            binding.finalReply = undefined;
+            reply.release();
+            const parts = [`兼容页收到流式结束到正式楼层挂载 ${Math.round(data.mountMs)} ms；挂载到首次显示 ${Math.round(data.readyMs - data.mountMs)} ms；${data.frames} 个互动页`];
+            if (Number.isInteger(data.created) && Number.isInteger(data.removed)) parts.push(`收尾期间本楼创建 ${data.created} 个、移除 ${data.removed} 个`);
+            if (Array.isArray(data.frameTimings)) data.frameTimings.slice(0, 12).forEach((row, index) => {
+                if (!row || ![row.startMs, row.loadMs, row.revealMs, row.domMs, row.resourcesMs, row.vueMs, row.vueBytes].every(Number.isFinite)) return;
+                const navigation = row.domMs < 0 ? '' : `，导航到 DOM 就绪 ${row.domMs} ms、DOM 就绪到 load ${row.resourcesMs} ms`;
+                const vue = row.vueMs < 0 ? '' : `，Vue 资源 ${row.vueMs} ms/${row.vueBytes} 字节`;
+                const images = Number.isInteger(row.externalImages) && row.externalImages > 0 && Number.isFinite(row.lastImageEndMs)
+                    ? `，load 前 ${row.externalImages} 次 HTTPS 图片请求，最后一次在导航后 ${row.lastImageEndMs} ms 结束` : '';
+                parts.push(`页 ${index + 1}：流结束后 ${row.startMs} ms 创建，创建到 load ${row.loadMs} ms${navigation}${vue}${images}，load 到可交互 ${row.revealMs} ms`);
+            });
+            recordDiagnostic('兼容', '回复显示分解', '成功', { elapsedMs: Math.round(performance.now() - reply.startedAt),
+                detail: parts.join('；') }, reply.id.slice(-8));
+            return;
+        }
         if (data.kind === 'compat:settle-timing') {
             const metrics = data.metrics;
             if (metrics && ['elapsed', 'backup', 'copy', 'diff', 'rpc', 'save', 'calls'].every(key => Number.isFinite(metrics[key]) && metrics[key] >= 0) && metrics.elapsed >= 250) {
@@ -317,7 +407,14 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
         if (data.kind !== 'compat:request' || !host || host.session() !== binding.session || binding.switching) return;
         const target = endpoint;
         const requestSession = binding.session;
-        const bookStart = data.measureBook && (data.method === 'worldbook.read' || data.method === 'worldbook.update') ? performance.now() : undefined;
+        const helperBookRequest = data.method === 'worldbook.read' || data.method === 'worldbook.update';
+        const reply = (fields: Record<string, unknown>) => {
+            const packet = { kind: 'compat:reply', token: binding.token, id: data.id, ...fields };
+            // Keep state updates on the same ordered channel as commands and snapshots.
+            if (fromRequestPort && helperBookRequest && !('delta' in fields) && binding.requestPort) binding.requestPort.postMessage(packet);
+            else win.postMessage(packet, compatibilityOrigin);
+        };
+        const bookStart = data.measureBook && helperBookRequest ? performance.now() : undefined;
         const streaming = data.method === 'extension.completion.read' || data.method === 'extension.completion.cancel';
         try {
             if (!streaming && (currentBranchEpoch() !== binding.branchEpoch || data.branchEpoch !== binding.branchEpoch)) throw new CompatibilityConnectionChangedError('操作所属故事路线已切换');
@@ -338,6 +435,8 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
                 const next = host.snapshot();
                 const delta = deltaSnapshot(false, next);
                 binding.session = next.session; binding.branchEpoch = next.branchEpoch ?? 0;
+                binding.templateAssets = undefined;
+                binding.templateHistory = undefined;
                 binding.opening = { id: next.messages[0]?.id ?? null, bundles, timer: setTimeout(() => {
                     if (endpoint !== binding) return;
                     if (binding.opening?.committing) {
@@ -355,13 +454,21 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
                 setTimeout(() => { if (endpoint === binding) resetCompatibilityBranch(); }, 0);
                 return;
             }
-            if (data.method === 'runtime.startup') await templateStartup;
+            if (data.method === 'runtime.startup') {
+                await templateStartup;
+                if (endpoint !== binding || host?.session() !== requestSession) return;
+                if (currentBranchEpoch() !== binding.branchEpoch) throw new CompatibilityConnectionChangedError('模板初始化所属故事路线已切换');
+            }
             const vectorRoute = data.method === 'extension.memoryVector' && data.params?.action === 'vec/bundle/create' ? host.snapshot().routeId : undefined;
             const call = () => host!.request(data.method === 'runtime.startup' ? 'runtime.ready' : data.method,
-                opening ? { ...data.params, opening: opening.id, allowedBundles: opening.bundles } : data.params ?? {}, binding.lifetime.signal);
+                opening ? { ...data.params, opening: opening.id, allowedBundles: opening.bundles }
+                    : data.method === 'runtime.startup' ? { startupPass: 'confirm' } : data.params ?? {}, binding.lifetime.signal);
             if (opening) opening.committing = true;
             const writeAt = bookStart !== undefined && data.method === 'worldbook.update' && data.params?.changes?.length ? performance.now() : undefined;
-            const write = Promise.resolve(mutatesStory(data.method) && data.method !== 'legacy.save' ? runBranchOperation(call) : call());
+            // An empty update still goes through the serialized worldbook handler
+            // for option and version validation. It cannot publish a story write.
+            const emptyBookUpdate = !!settleJob?.progress && data.method === 'worldbook.update' && Array.isArray(data.params?.changes) && data.params.changes.length === 0;
+            const write = Promise.resolve(!emptyBookUpdate && mutatesStory(data.method) && data.method !== 'legacy.save' ? runBranchOperation(call) : call());
             if (opening) opening.write = write;
             const result = await write.finally(() => { if (opening) opening.committing = false; });
             const returnedAt = writeAt === undefined ? undefined : performance.now();
@@ -373,21 +480,24 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
                 const projection = writeAt === undefined ? undefined : { floorsMs: 0, checked: 0, refreshed: 0 };
                 const snapshot = host.snapshot(projection);
                 const changed = (snapshot.branchEpoch ?? 0) !== binding.branchEpoch;
-                const unchangedBookRequest = (data.method === 'worldbook.read' || data.method === 'worldbook.update') && snapshot === lastSnapshot;
+                const unchangedBookRequest = helperBookRequest && snapshot === lastSnapshot;
                 const deltaAt = projection ? performance.now() : 0;
                 const delta = !streaming && !changed && !unchangedBookRequest ? deltaSnapshot(data.method === 'runtime.sync', snapshot) : undefined;
                 const readyAt = bookStart === undefined ? undefined : performance.now();
                 const bookDispatch = writeAt === undefined || returnedAt === undefined ? undefined : { beforeWriteMs: writeAt - bookStart!, writeMs: returnedAt - writeAt, snapshotMs: readyAt! - returnedAt, ...projection, deltaMs: readyAt! - deltaAt };
-                win.postMessage({ kind: 'compat:reply', token: target.token, id: data.id, result, ...(delta && { delta }), ...(readyAt !== undefined && { bookHostMs: readyAt - bookStart! }), ...(bookDispatch && { bookDispatch }) }, compatibilityOrigin);
+                reply({ result, ...(delta && { delta }), ...(readyAt !== undefined && { bookHostMs: readyAt - bookStart! }), ...(bookDispatch && { bookDispatch }) });
                 if (changed) setTimeout(() => { if (endpoint === target) resetCompatibilityBranch(); }, 0);
             }
         } catch (error) {
-            if (endpoint === target && binding.session === requestSession) win.postMessage({ kind: 'compat:reply', token: target.token, id: data.id, error: error instanceof Error ? error.message : String(error), errorName: error instanceof Error ? error.name : 'Error',
-                ...(currentBranchEpoch() === binding.branchEpoch && { delta: deltaSnapshot(true) }) }, compatibilityOrigin);
+            if (endpoint === target && binding.session === requestSession) reply({ error: error instanceof Error ? error.message : String(error), errorName: error instanceof Error ? error.name : 'Error',
+                ...(currentBranchEpoch() === binding.branchEpoch && { delta: deltaSnapshot(true) }) });
             if (data.method === 'legacy.commitOpening') setTimeout(() => { if (endpoint === binding) resetCompatibilityBranch(); }, 0);
         }
     };
-    window.addEventListener('message', handle);
+    const handleWindowMessage = (event: MessageEvent) => {
+        if (event.source === win && event.origin === compatibilityOrigin) void handle(event.data);
+    };
+    window.addEventListener('message', handleWindowMessage);
     const syncComposer = (event: Event) => {
         if (endpoint === binding) win.postMessage({ kind: 'compat:composer', token: binding.token,
             text: (event as CustomEvent<string>).detail }, compatibilityOrigin);
@@ -395,11 +505,12 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
     window.addEventListener('tipsy-composer-value', syncComposer);
     win.postMessage({ kind: 'compat:ping' }, compatibilityOrigin);
     binding.dispose = () => { if (endpoint === binding) disconnect(new CompatibilityConnectionChangedError('兼容界面已关闭')); };
-    binding.removeListeners = () => { clearTimeout(timer); window.removeEventListener('message', handle); window.removeEventListener('tipsy-composer-value', syncComposer); };
+    binding.removeListeners = () => { clearTimeout(timer); binding.requestPort?.close(); window.removeEventListener('message', handleWindowMessage); window.removeEventListener('tipsy-composer-value', syncComposer); };
     return binding.dispose;
 }
 function disconnect(error: Error) {
     endpoint?.lifetime.abort(error);
+    endpoint?.finalReply?.release();
     if (endpoint?.opening) clearTimeout(endpoint.opening.timer);
     endpoint?.removeListeners?.();
     if (endpoint) void Promise.resolve(host?.request('runtime.disconnect', { session: endpoint.session })).catch(error => console.warn('兼容会话关闭失败', error));
@@ -426,16 +537,77 @@ export function publishCompatibilityGenerationProgress(id: string, text: string,
     if (endpoint) endpoint.window.postMessage({ kind: 'compat:generation-progress', token: endpoint.token, id, text, reasoning }, compatibilityOrigin);
 }
 export function publishNativeGenerationProgress(messageId: string, floor: number, text: string, reasoning: string, done = false): void {
-    if (endpoint) endpoint.window.postMessage({ kind: 'compat:native-progress', token: endpoint.token, messageId, floor, text, reasoning, done }, compatibilityOrigin);
-}
-export function syncCompatibilityFrame(): void {
-    if (endpoint && !endpoint.switching && !endpoint.opening && lastSnapshot && host?.session() === endpoint.session) {
-        const snapshot = host.snapshot();
-        if ((snapshot.branchEpoch ?? 0) === endpoint.branchEpoch && snapshot !== lastSnapshot) endpoint.window.postMessage({ kind: 'compat:snapshot', token: endpoint.token, delta: deltaSnapshot(false, snapshot) }, compatibilityOrigin);
+    if (!endpoint) return;
+    if (done) {
+        endpoint.finalReply?.release();
+        let release!: () => void;
+        const painted = new Promise<void>(resolve => { release = resolve; });
+        endpoint.finalReply = { id: messageId, branchEpoch: endpoint.branchEpoch, startedAt: performance.now(), painted, release };
     }
+    endpoint.window.postMessage({ kind: 'compat:native-progress', token: endpoint.token, messageId, floor, text, reasoning, done }, compatibilityOrigin);
 }
-export async function commandCompatibilityRuntime(command: string, args: unknown[] = [], required = false, reuseTemplateAssets = false, signal?: AbortSignal): Promise<RuntimeResult> {
+export function waitForReplyPaint(): Promise<void> | undefined {
+    const reply = endpoint?.finalReply;
+    if (!reply || reply.branchEpoch !== currentBranchEpoch() || document.hidden) return;
+    // A hidden reader or an author iframe waiting for a remote asset must not
+    // prevent automatic template maintenance from running.
+    return new Promise(resolve => {
+        const timeout = setTimeout(resolve, 2500);
+        void reply.painted.then(() => { clearTimeout(timeout); resolve(); });
+    });
+}
+export function createCompatibilityDeltaTiming(): CompatibilityDeltaTiming {
+    return { prepareDeltaMs: 0, postMs: 0, floorsMs: 0, checked: 0, refreshed: 0, messages: 0, scopes: 0 };
+}
+
+export function observeCompatibilityPromptCommit(requestId: string): () => void {
+    const target = endpoint;
+    if (!target || host?.session() !== target.session) return () => {};
+    const commit = { requestId: requestId.slice(0, 8), branchEpoch: target.branchEpoch };
+    target.promptCommit = commit;
+    return () => { if (target.promptCommit === commit) target.promptCommit = undefined; };
+}
+
+function recordDeltaCounts(timing: CompatibilityDeltaTiming, delta: CompatSnapshotDelta) {
+    timing.messages = delta.messages.length;
+    timing.scopes = Object.keys(delta.scopes ?? {}).length;
+}
+
+function recordSnapshotTiming(timing: CompatibilitySnapshotTiming, applyMs: number, deferred: boolean) {
+    const ms = Math.round;
+    recordDiagnostic('兼容', '定时快照同步', '成功', { elapsedMs: ms(timing.prepareDeltaMs + timing.postMs + applyMs),
+        detail: `宿主准备差量 ${ms(timing.prepareDeltaMs)} ms（楼层 ${ms(timing.floorsMs)} ms，检查 ${timing.checked} 楼次、重算 ${timing.refreshed} 楼次）；提交消息 ${ms(timing.postMs)} ms；${deferred ? '差量入队' : '兼容页应用差量'} ${ms(applyMs)} ms；发送 ${timing.messages} 条楼层记录、${timing.scopes} 个变量作用域` }, timing.requestId);
+}
+
+export function syncCompatibilityFrame(scheduled = false): void {
+    const target = endpoint;
+    if (!target || target.switching || target.opening || !lastSnapshot || !host || host.session() !== target.session) return;
+    const timing = scheduled ? createCompatibilityDeltaTiming() : undefined;
+    const startedAt = timing ? performance.now() : 0;
+    const snapshot = host.snapshot(timing);
+    if ((snapshot.branchEpoch ?? 0) !== target.branchEpoch || snapshot === lastSnapshot) return;
+    const delta = deltaSnapshot(false, snapshot);
+    if (!timing) {
+        target.window.postMessage({ kind: 'compat:snapshot', token: target.token, delta }, compatibilityOrigin);
+        return;
+    }
+    const postAt = performance.now();
+    timing.prepareDeltaMs = postAt - startedAt;
+    recordDeltaCounts(timing, delta);
+    const requestId = target.promptCommit?.branchEpoch === target.branchEpoch ? target.promptCommit.requestId : undefined;
+    const measure = !!requestId || timing.prepareDeltaMs >= 100 || timing.messages >= 8;
+    target.window.postMessage({ kind: 'compat:snapshot', token: target.token, delta, measure }, compatibilityOrigin);
+    timing.postMs = performance.now() - postAt;
+    if (!measure) return;
+    const timings = target.snapshotTimings ??= new Map();
+    if (timings.size >= 32) timings.delete(timings.keys().next().value!);
+    timings.set(snapshot.revision, { ...timing, revision: snapshot.revision, requestId });
+}
+
+export async function commandCompatibilityRuntime(command: string, args: unknown[] = [], required = false, reuseTemplateAssets = false, signal?: AbortSignal, timing?: CompatibilityDeltaTiming | CompatibilityPromptDispatchTiming): Promise<RuntimeResult> {
     signal?.throwIfAborted();
+    const promptDispatch = timing && 'readyMs' in timing ? timing : undefined;
+    const readyAt = promptDispatch ? performance.now() : 0;
     const session = host?.session();
     if (!session || (!required && (!endpoint || endpoint.session !== session))) {
         if (required) throw new Error('角色兼容宿主尚未安装');
@@ -446,6 +618,7 @@ export async function commandCompatibilityRuntime(command: string, args: unknown
     // during startup run inside the author realm and do not pass through this gate.
     await target.transport;
     if (!['claimTemplateTask', 'finishTemplateTask'].includes(command)) await target.ready;
+    if (promptDispatch) promptDispatch.readyMs = performance.now() - readyAt;
     signal?.throwIfAborted();
     if (endpoint !== target || host?.session() !== session) throw new CompatibilityConnectionChangedError('兼容会话在执行前已切换');
     const id = ++sequence;
@@ -484,19 +657,46 @@ export async function commandCompatibilityRuntime(command: string, args: unknown
         }
         try {
             let templateAssets: Partial<TemplateAssets> | undefined;
-            let nextAssets: Partial<TemplateAssets> | undefined;
+            let nextAssets: TemplateAssets | undefined;
+            let templateHistory: TemplateHistoryDelta | undefined;
+            let nextHistory: TemplateHistory | undefined;
+            const prepareAssetsAt = promptDispatch ? performance.now() : 0;
             if (command === 'assemblePrompt' && reuseTemplateAssets) {
-                const input = { ...(args[0] as Record<string, unknown>) };
-                templateAssets = {}; nextAssets = {};
-                for (const field of templateAssetFields) {
-                    (nextAssets as Record<string, unknown>)[field] = input[field];
-                    if (!target.templateAssets || target.templateAssets[field] !== input[field]) (templateAssets as Record<string, unknown>)[field] = input[field];
-                    delete input[field];
+                const input = { ...(args[0] as AssemblePromptInput) };
+                templateAssets = {};
+                const retained: Partial<TemplateAssets> = {};
+                for (const group of templateAssetGroups) {
+                    const changed = group.some(field => !target.templateAssets || target.templateAssets[field] !== input[field]);
+                    for (const field of group) {
+                        Object.assign(retained, { [field]: input[field] });
+                        if (changed) Object.assign(templateAssets, { [field]: input[field] });
+                        delete (input as Partial<TemplateAssets>)[field];
+                    }
                 }
-                args = [input];
+                nextAssets = retained as TemplateAssets;
+                const { messages, initialMessageVariables, ...body } = input;
+                const transfer = templateHistoryDelta(input, target.templateHistory);
+                templateHistory = transfer.history;
+                nextHistory = transfer.next;
+                args = [body, ...args.slice(1)];
             }
-            target.window.postMessage({ kind: 'compat:command', token: target.token, id, command, args, templateAssets, delta: deltaSnapshot() }, compatibilityOrigin);
+            if (promptDispatch) {
+                promptDispatch.prepareAssetsMs = performance.now() - prepareAssetsAt;
+                promptDispatch.assetFields = templateAssets ? Object.keys(templateAssets).length : templateAssetFields.length;
+            }
+            const deltaAt = timing ? performance.now() : 0;
+            // Claim only reserves the lease. Its receiver never consumes a delta, so stop
+            // advancing the last-sent snapshot until a command or update can apply it.
+            const delta = command === 'claimTemplateTask' ? undefined : deltaSnapshot(false, host!.snapshot(timing));
+            const postAt = timing ? performance.now() : 0;
+            if (timing) {
+                timing.prepareDeltaMs = postAt - deltaAt;
+                if (delta) recordDeltaCounts(timing, delta);
+            }
+            target.window.postMessage({ kind: 'compat:command', token: target.token, id, command, args, templateAssets, templateHistory, delta }, compatibilityOrigin);
+            if (timing) timing.postMs = performance.now() - postAt;
             if (nextAssets) target.templateAssets = nextAssets;
+            if (nextHistory) target.templateHistory = nextHistory;
         }
         catch (error) { clearTimeout(timer); pending.delete(id); reject(error instanceof Error ? error : new Error(String(error))); }
     }).finally(() => { if (abort) signal?.removeEventListener('abort', abort); });

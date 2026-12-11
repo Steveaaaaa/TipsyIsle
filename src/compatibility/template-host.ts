@@ -1,4 +1,4 @@
-import { assemblePromptPipeline, type AssemblePromptInput } from '../pipeline/prompt-assembler';
+import { assemblePromptContent, type AssemblePromptInput, type PromptExecutionTiming } from '../pipeline/prompt-assembler';
 import { TemplateRuntime, type TemplateRuntimeHooks } from '../pipeline/template-runtime';
 import { templatePreparationKey } from '../pipeline/template-lifecycle';
 import type { AssembledPromptResult } from '../types';
@@ -19,7 +19,8 @@ export class ResidentTemplateHost {
     private committing = false;
     private poisoned?: Error;
     private sessionRevision = 0;
-    constructor(private readonly hooks: TemplateRuntimeHooks, private readonly commit: (runtime: TemplateRuntime) => Promise<void>) {}
+    constructor(private readonly hooks: TemplateRuntimeHooks,
+        private readonly commit: (runtime: TemplateRuntime, changes: ReturnType<TemplateRuntime['changes']>) => Promise<void>) {}
     get current() { return this.runtime; }
     get isExecuting() { return this.executing; }
     get isIdle() { return !this.executing && !this.committing && !this.currentLease; }
@@ -67,39 +68,47 @@ export class ResidentTemplateHost {
     }
     private checkpoint() {
         return { runtime: this.runtime, state: this.runtime?.checkpoint(), key: this.key,
-            defines: _.cloneDeep(this.defines), initialVariables: _.cloneDeep(this.initialVariables) };
+            fallback: this.runtime ? undefined : { defines: _.cloneDeep(this.defines), initialVariables: _.cloneDeep(this.initialVariables) } };
     }
     private restore(checkpoint: ReturnType<ResidentTemplateHost['checkpoint']>) {
         this.runtime?.disposeExecution();
         if (checkpoint.state) checkpoint.runtime!.restore(checkpoint.state);
-        else {
+        else if (checkpoint.fallback) {
             for (const value of [this.defines, this.initialVariables]) for (const name of Object.keys(value)) delete value[name];
-            Object.assign(this.defines, checkpoint.defines); Object.assign(this.initialVariables, checkpoint.initialVariables);
+            Object.assign(this.defines, checkpoint.fallback.defines); Object.assign(this.initialVariables, checkpoint.fallback.initialVariables);
         }
         this.runtime = checkpoint.runtime; this.key = checkpoint.key;
     }
     private async commitCurrent(): Promise<void> {
-        if (!this.runtime?.hasChanges()) return;
+        const runtime = this.runtime;
+        if (!runtime) return;
+        const changes = runtime.changes();
+        if (!runtime.hasChanges(changes)) return;
         this.committing = true;
-        try { await this.commit(this.runtime); this.runtime.acceptChanges(); }
+        try { await this.commit(runtime, changes); runtime.acceptChanges(); }
         finally { this.committing = false; if (this.isIdle) this.hooks.idle?.(); }
     }
     /** Returned contexts remain live. Flush their setters before replacing any baseline. */
     save(): Promise<void> {
         return this.enqueue(() => this.commitCurrent());
     }
-    run(input: AssemblePromptInput, afterNativeScan?: NativeScanHook): Promise<AssembledPromptResult> {
+    run(input: AssemblePromptInput, afterNativeScan?: NativeScanHook, timing?: PromptExecutionTiming): Promise<AssembledPromptResult> {
         const sessionRevision = this.sessionRevision;
         return new Promise((resolve, reject) => {
             void this.enqueue(async () => {
                 if (sessionRevision !== this.sessionRevision) throw new Error('模板请求所属聊天已切换');
+                const startedAt = timing ? performance.now() : 0;
                 await this.commitCurrent();
+                const checkpointAt = timing ? performance.now() : 0;
                 const checkpoint = this.checkpoint();
+                if (timing) timing.phases.templateCheckpointMs += performance.now() - checkpointAt;
                 this.executing = true;
                 const stopWatchdog = this.executionWatchdog();
                 try {
+                    const prepareAt = timing ? performance.now() : 0;
                     const runtime = await this.prepare(input);
-                    const result = await assemblePromptPipeline(input, runtime, afterNativeScan);
+                    if (timing) timing.phases.templateHostPrepareMs += performance.now() - prepareAt;
+                    const result = await assemblePromptContent(input, runtime, false, afterNativeScan, timing);
                     if (sessionRevision !== this.sessionRevision) throw new Error('模板请求所属聊天已切换');
                     this.assertWritable(); stopWatchdog();
                     // Clone now; next begin() mutates the runtime's data objects in place.
@@ -122,6 +131,7 @@ export class ResidentTemplateHost {
                     const timer = setTimeout(() => finish(false), 30000);
                     this.currentLease = { id, finish, claim: () => clearTimeout(timer) };
                     this.executing = false;
+                    if (timing) timing.executionMs = performance.now() - startedAt;
                     resolve({ ...output, templateTransactionId: id });
                     await accepted;
                 } catch (error) {

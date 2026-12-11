@@ -1,4 +1,5 @@
 import _ from 'lodash';
+import { original } from 'immer';
 import { scopedVariableStore, getScopedVariables, replaceScopedVariables, replaceExtensionVariables } from '../scoped-variable-store';
 import { normalizeMvuVariables } from '../../pipeline/mvu-data';
 import type { HelperVariableOption, VariableWrite } from '../../compatibility/contracts';
@@ -38,20 +39,22 @@ export function saveHelperVariables(variables: Record<string, unknown>, option: 
         const node = path.at(index);
         if (!node || !Number.isInteger(index)) throw new Error('变量指定的消息楼层不存在');
         replaceScopedVariables(value, 'message', { ...ctx, messageId: node.id });
-        if (node.id === path.at(-1)?.id) {
+        const latest = node.id === path.at(-1)?.id;
+        if (latest && 'stat_data' in value && getEffectiveMvuSettings(state).settings['mvu.update_chat'] === true) {
             const chat = getScopedVariables('chat', ctx);
-            // Keep the MVU data and its declarations together in the current chat projection.
-            if ('stat_data' in value && getEffectiveMvuSettings(state).settings['mvu.update_chat'] === true) {
-                const projection = mvuChatProjection(value);
-                for (const key of ['display_data', 'delta_data']) if (!(key in projection)) delete chat[key];
-                replaceScopedVariables({ ...chat, ...projection }, 'chat', ctx);
-            }
+            const projection = mvuChatProjection(value);
+            for (const key of ['display_data', 'delta_data']) if (!(key in projection)) delete chat[key];
+            replaceScopedVariables({ ...chat, ...projection }, 'chat', ctx);
         }
         workspaceStore.setState(draft => {
-            const target = draft.messages.find(m => m.id === node.id)!;
-            const chatVariables = structuredClone(getScopedVariables('chat', ctx));
-            target.extra = { ...target.extra, swipeVariables: { ...(target.extra?.swipeVariables as object ?? {}), [node.activeSwipeIndex]: value },
-                ...(node.id === path.at(-1)?.id ? { chatVariables, swipeChatVariables: { ...(target.extra?.swipeChatVariables as object ?? {}), [node.activeSwipeIndex]: chatVariables } } : {}) };
+            const messages = original(draft)!.messages.slice();
+            const position = messages.findIndex(message => message.id === node.id);
+            const target = messages[position];
+            const chatVariables = latest ? getScopedVariables('chat', ctx) : undefined;
+            const extra = { ...target.extra, swipeVariables: { ...(target.extra?.swipeVariables as object ?? {}), [node.activeSwipeIndex]: value },
+                ...(latest ? { chatVariables, swipeChatVariables: { ...(target.extra?.swipeChatVariables as object ?? {}), [node.activeSwipeIndex]: chatVariables } } : {}) };
+            messages[position] = { ...target, extra };
+            draft.messages = messages;
         });
     } else if (type === 'script') {
         const trees = getWorkspaceScriptTrees(state);

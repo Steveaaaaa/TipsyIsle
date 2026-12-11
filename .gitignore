@@ -50,6 +50,7 @@ key.properties
 
 # Local design workspace, editor state and temporary files
 /.impeccable/
+/.workbuddy/
 /.idea/
 /.vscode/
 .DS_Store

@@ -9,6 +9,14 @@ import { routeMessageKey, routeMessages } from '../store/route-message-data';
 const internalKeys = new Set(['swipeVariables', 'chatVariables', 'timedStates', 'swipeHostMetadata', 'tipsy_host_illustrations', 'swipeChatVariables', 'swipeTimedStates',
     'templateState', 'swipeTemplateStates', 'helperSwipeInfo', 'helperTopLevel', 'tipsy_template_render', 'tipsy_template_source', 'tipsy_generation_incomplete',
     'tipsy_mvu_initialized', 'tipsy_mvu_initialization_pending', 'tipsy_template_variables_initialized', 'tipsy_generation_terminal', 'tipsy_metrics']);
+
+// Branch checkpoints are consumed on the host. The frame still receives public
+// extras, the per-swipe variables and all fields needed by rendering and MVU.
+export function compatibilityMessageExtra(extra: ChatMessageNode['extra']): ChatMessageNode['extra'] {
+    if (!extra) return extra;
+    const { chatVariables, timedStates, templateState, swipeChatVariables, swipeTimedStates, swipeTemplateStates, swipeHostMetadata, ...frameExtra } = extra;
+    return frameExtra;
+}
 function sourceExtra(node: ChatMessageNode, swipe: number) {
     const table = node.extra?.helperSwipeInfo as Record<string, Record<string, unknown>> | undefined;
     const original = node.swipes[swipe];
@@ -19,12 +27,34 @@ export function messageBaibaiLeafId(node: ChatMessageNode, metadata: Record<stri
     const extra = routeMessages(metadata)?.[routeMessageKey(node, swipe)]?.extra ?? sourceExtra(node, swipe) ?? node.extra ?? {};
     return baibaiLeaf(extra, swipe)?.id;
 }
+export function readMessageExtra(node: ChatMessageNode, swipe = node.activeSwipeIndex, metadata?: Record<string, unknown>): Record<string, unknown> {
+    const saved = sourceExtra(node, swipe);
+    return routeExtra(node, saved
+        ?? Object.fromEntries(Object.keys(node.extra ?? {}).filter(key => !internalKeys.has(key)).map(key => [key, node.extra![key]])), metadata, swipe);
+}
 export function messageExtra(node: ChatMessageNode, swipe = node.activeSwipeIndex, metadata?: Record<string, unknown>): Record<string, unknown> {
-    return structuredClone(routeExtra(node, sourceExtra(node, swipe)
-        ?? Object.fromEntries(Object.entries(node.extra ?? {}).filter(([key]) => !internalKeys.has(key))), metadata, swipe));
+    const extra = readMessageExtra(node, swipe, metadata);
+    // Empty extras and single scalar fields are common even in very long chats.
+    // Return a fresh record in these cases and let structuredClone handle nested data.
+    if (Object.getPrototypeOf(extra) === Object.prototype || Object.getPrototypeOf(extra) === null) {
+        const keys = Object.keys(extra);
+        if (!keys.length) return {};
+        if (keys.length === 1) {
+            const key = keys[0];
+            const descriptor = Object.getOwnPropertyDescriptor(extra, key);
+            if (descriptor && Object.hasOwn(descriptor, 'value')) {
+                const value = descriptor.value;
+                if (value == null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return { [key]: value };
+            }
+        }
+    }
+    return structuredClone(extra);
 }
 export function messageTopLevel(node: ChatMessageNode): Record<string, unknown> {
-    return structuredClone((node.extra?.helperTopLevel as Record<string, unknown> | undefined) ?? {});
+    return structuredClone(readMessageTopLevel(node));
+}
+export function readMessageTopLevel(node: ChatMessageNode): Record<string, unknown> {
+    return (node.extra?.helperTopLevel as Record<string, unknown> | undefined) ?? {};
 }
 export const hostHiddenKey = 'tipsy_host_hidden_messages';
 export const hostIllustrationKey = 'tipsy_host_illustrations';

@@ -56,7 +56,8 @@ const server = http.createServer(async (req, res) => {
     const file = path.resolve(dist, `.${pathname}`);
     if (!file.startsWith(dist + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); res.end(); return; }
     res.setHeader('Content-Type', types[path.extname(file)] ?? 'application/octet-stream');
-    res.setHeader('Cache-Control', 'no-store');
+    const versionedVue = /^\/assets\/vue\.global\.prod-[\w-]{8,}\.js$/.test(pathname);
+    res.setHeader('Cache-Control', versionedVue ? 'public, max-age=31536000, immutable' : 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     // Only the author asset origin and HTTPS are reachable; application gateway access stays in RPC.

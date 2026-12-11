@@ -5,7 +5,7 @@ import { volumeMessage, type VolumeSummary } from './volume-summary';
 import { ledgerMessages, type TemporalFact } from './temporal-ledger';
 import { historyPolicy, workingHistoryText, type HistoryPolicy } from './narrative-text';
 export { historyPolicy, workingHistoryText } from './narrative-text';
-import { prepareTokenCounter, type TokenizerSelection } from './token-counter';
+import { prepareTokenCounter, type TokenCounterTiming, type TokenizerSelection } from './token-counter';
 export { estimateTokenCount } from './token-counter';
 import { applyRegexScripts, evaluateMacros, orderedRegexScripts } from './macro-regex-engine';
 import { TemplateRuntime } from './template-runtime';
@@ -93,15 +93,54 @@ export interface AssemblePromptInput {
     nativePrompt?: NativePromptInput;
 }
 
-export async function assemblePromptPipeline(input: AssemblePromptInput, runtime?: TemplateRuntime, afterNativeScan?: NativeScanHook): Promise<AssembledPromptResult> {
+/** Execution-side phase totals. Each realm measures with its own monotonic clock. */
+export interface PromptExecutionPhases {
+    templatePrepMs: number;
+    templateHostPrepareMs: number;
+    templateCheckpointMs: number;
+    templateFinalPassMs: number;
+    worldbookScanMs: number;
+    historyTokenizeMs: number;
+    pluginHooksMs: number;
+}
+export interface PromptHistoryTiming extends TokenCounterTiming {
+    prepared: number;
+    contextMs: number;
+    cleanupMs: number;
+    budgetMs: number;
+}
+
+export interface PromptExecutionTiming {
+    executionMs: number;
+    phases: PromptExecutionPhases;
+    history: PromptHistoryTiming;
+}
+
+export function createPromptExecutionTiming(): PromptExecutionTiming {
+    return { executionMs: 0,
+        phases: { templatePrepMs: 0, templateHostPrepareMs: 0, templateCheckpointMs: 0, templateFinalPassMs: 0,
+            worldbookScanMs: 0, historyTokenizeMs: 0, pluginHooksMs: 0 },
+        history: { initializeMs: 0, cached: 0, computed: 0, computeMs: 0, prepared: 0, contextMs: 0, cleanupMs: 0, budgetMs: 0 } };
+}
+
+export async function assemblePromptPipeline(input: AssemblePromptInput, runtime?: TemplateRuntime, afterNativeScan?: NativeScanHook, timing?: PromptExecutionTiming): Promise<AssembledPromptResult> {
     const templates = runtime ?? new TemplateRuntime(input);
+    const prompt = await assemblePromptContent(input, templates, !runtime, afterNativeScan, timing);
+    return { ...prompt, ...templates.changes() };
+}
+
+/** Build the prompt. The caller collects variable changes at its transaction boundary. */
+export async function assemblePromptContent(input: AssemblePromptInput, templates: TemplateRuntime, preload: boolean, afterNativeScan?: NativeScanHook, timing?: PromptExecutionTiming) {
     const literals = input.nativePrompt && !input.templateTask && !input.templatePreview && !input.helperGeneration ? promptLiterals(input.nativePrompt) : undefined;
     templates.nativeMacroMask = literals?.mask;
-    try { return await assemble(input, templates, !runtime, literals, afterNativeScan); }
+    try { return await assemble(input, templates, preload, literals, afterNativeScan, timing); }
     finally { templates.nativeMacroMask = undefined; }
 }
 
-async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, preload: boolean, literals?: ReturnType<typeof promptLiterals>, afterNativeScan?: NativeScanHook): Promise<AssembledPromptResult> {
+async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, preload: boolean, literals?: ReturnType<typeof promptLiterals>, afterNativeScan?: NativeScanHook, timing?: PromptExecutionTiming): Promise<Omit<AssembledPromptResult, keyof ReturnType<TemplateRuntime['changes']>>> {
+    const phases = timing?.phases, historyTiming = timing?.history;
+    const phaseAt = () => phases ? performance.now() : 0;
+    const phaseEnd = (key: keyof PromptExecutionPhases, at: number) => { if (phases) phases[key] += performance.now() - at; };
     const {
         character,
         preset,
@@ -114,8 +153,13 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
     } = input;
 
     const expandWorldInfo = (text: string, entry: LorebookEntry) => templates.expand(text, entry.depth, entry.role ?? 'system', 'world_info', `world-info:${entry.world}:${entry.uid}`);
-    if (preload) await templates.preload(expandWorldInfo, input.templateTask?.type === 'preload');
+    if (preload) {
+        const at = phaseAt();
+        await templates.preload(expandWorldInfo, input.templateTask?.type === 'preload');
+        phaseEnd('templatePrepMs', at);
+    }
     if (input.templateTask) {
+        const taskAt = phaseAt();
         let templateContent = '';
         let templateMessageContent: string | undefined;
         if (input.templateTask.type === 'render') {
@@ -146,15 +190,21 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
                 return `<div class="tipsy-template-message">${before}${content}${after}</div>`;
             }));
         }
-        return { messages: [], activatedLorebookEntries: [], nextTimedStates: timedStates, templateContent, templateMessageContent, ...templates.changes(), compatibilityWarnings: [...templates.warnings],
+        phaseEnd('templatePrepMs', taskAt);
+        return { messages: [], activatedLorebookEntries: [], nextTimedStates: timedStates, templateContent, templateMessageContent, compatibilityWarnings: [...templates.warnings],
             tokenUsage: { system: 0, lorebook: 0, history: 0, total: 0, budgetRemaining: maxContextTokens }, droppedHistoryCount: 0 };
     }
-    const tokenizer = await prepareTokenCounter(input.modelName, input.tokenizer);
+    const tokenizerAt = phaseAt();
+    const tokenizer = await prepareTokenCounter(input.modelName, input.tokenizer, historyTiming);
+    phaseEnd('historyTokenizeMs', tokenizerAt);
     const countTokens = literals ? (text: string) => tokenizer(literals.reveal(text)) : tokenizer;
+    const createIncremental = tokenizer.createIncremental;
     templates.countTokens = countTokens;
     templates.regex.deactivate({ message: true });
     const finalVariables = templates.variables;
+    const activationAt = phaseAt();
     for (const activation of input.templateActivations ?? []) await templates.activewi(activation.world, Number.isNaN(Number(activation.uid)) ? activation.uid : Number(activation.uid), activation.force);
+    phaseEnd('templatePrepMs', activationAt);
     const globalVariables = templates.globals;
     const globalVariableChanges = templates.globalChanges;
     const macroCtx = {
@@ -193,19 +243,27 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
     if (literals) for (const item of input.nativePrompt!.injections) if (item.scan || item.position === 'scanOnly') additionalScanText.push(item.text);
     const expandText = (raw: string, depth = 0, role: 'system' | 'user' | 'assistant' = 'system', worldInfo = false) => templates.expand(raw, depth, role, worldInfo ? 'world_info' : 'prompt');
 
+    const generateBeforeAt = phaseAt();
     const generateBefore = await templates.withEnvironment({ runType: 'generate', isDryRun: false, generateType: input.generationType ?? 'normal' }, async () => {
         if (templates.features.generate_loader_enabled) await templates.beginStage();
         return templates.loader('generate_before', undefined, '', '', expandWorldInfo);
     });
+    phaseEnd('templatePrepMs', generateBeforeAt);
     const helperUserInput = helper ? applyRegexScripts((helper.config.user_input ?? '').split(/(<%[\s\S]*?%>)/g)
         .map(part => part.startsWith('<%') ? part : evaluateMacros(part, macroCtx)).join(''), allRegex,
         { stage: 'user_input', role: 'user', macroContext: macroCtx }) : '';
     const worldSettings = { ...defaultWorldinfoSettings, ...input.worldinfoSettings };
     const scanTexts = [...selectedHistory.map(message => worldSettings.include_names && 'speakerName' in message ? `${message.speakerName}: ${message.content}` : message.content), ...(helperUserInput ? [helperUserInput] : [])];
+    const worldInfoPrepAt = phaseAt();
     await templates.beginStage();
+    phaseEnd('templatePrepMs', worldInfoPrepAt);
+    const worldInfoEventsAt = phaseAt();
     await templates.prepareWorldInfoEvents();
     await templates.prepareExternalWorldInfo();
+    phaseEnd('pluginHooksMs', worldInfoEventsAt);
+    const lorebookPrepAt = phaseAt();
     const scanBooks = await templates.prepareLorebooks((text, entry) => expandText(text, entry.depth, entry.role ?? 'system', true));
+    phaseEnd('templatePrepMs', lorebookPrepAt);
 
     const stickyMap = new Map<string, number>();
     const cooldownMap = new Map<string, number>();
@@ -256,6 +314,10 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
             preview: input.templatePreview,
             tokenBudget: globalBudget,
             countTokens,
+            createBudgetCounter: createIncremental && (() => {
+                const count = createIncremental();
+                return literals ? (text: string) => count(literals.reveal(text)) : count;
+            }),
             priority,
             recursive: worldSettings.recursive,
             minActivations: worldSettings.min_activations,
@@ -267,9 +329,12 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
             onScanDone: templates.worldInfoScanListener(),
         });
     };
+    const scanAt = phaseAt();
     let scanResult = await scan();
+    phaseEnd('worldbookScanMs', scanAt);
     const evaluated = new Map<string, LorebookEntry>();
     for (let round = 0; ; round++) {
+        const evaluateAt = phaseAt();
         if (round >= 128 || evaluated.size > 4096) throw new Error('模板激活世界书超过限制');
         const before = JSON.stringify([...templates.forced]);
         for (const entry of scanResult.activatedEntries) {
@@ -277,21 +342,29 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
             if (evaluated.has(key) || templates.suppressed.has(key) && !templates.forceActivationKeys.has(key)) continue;
             evaluated.set(key, { ...entry, content: templates.preprocessed.has(key) ? entry.content : await templates.withWorldInfo(entry, () => expandText(entry.content, entry.depth, entry.role ?? 'system', true)) });
         }
-        if (before === JSON.stringify([...templates.forced])) break;
+        const unchanged = before === JSON.stringify([...templates.forced]);
+        phaseEnd('templatePrepMs', evaluateAt);
+        if (unchanged) break;
+        const rescanAt = phaseAt();
         scanResult = await scan();
+        phaseEnd('worldbookScanMs', rescanAt);
     }
     const activatedEntries = scanResult.activatedEntries.filter(allowed).map(entry => ({ ...entry, content: evaluated.get(entryKey(entry))?.content ?? entry.content }));
     const activationKeys = literals && input.nativePrompt!.afterScan ? new Set(activatedEntries.map(entryKey)) : undefined;
     const hits = activationKeys ? scanResult.hits.filter(hit => activationKeys.has(`${hit.world}::${hit.uid}`)) : undefined;
+    const afterScanAt = phaseAt();
     const afterScan = hits && afterNativeScan ? await afterNativeScan(input.nativePrompt!.id, hits.slice(0, 100).map(hit => ({
         book: (hit.world ?? '').slice(0, 200), uid: typeof hit.uid === 'string' ? hit.uid.slice(0, 200) : hit.uid, label: hit.comment.slice(0, 200),
         reason: hit.reason, matchedKeys: hit.matchedKeys.slice(0, 12).map(key => key.slice(0, 200)),
     })), hits.length).catch(() => undefined) : undefined;
+    phaseEnd('pluginHooksMs', afterScanAt);
     if (worldSettings.overflow_alert && scanResult.budgetOverflowed) templates.warnings.add(`世界书预算提示：本轮预算 ${globalBudget} Tokens（上下文的 ${worldSettings.context_percentage}%${worldSettings.budget_cap > 0 ? `，另设 ${worldSettings.budget_cap} Tokens 上限` : ''}），保留 ${activatedEntries.length} 条，部分内容未纳入本轮提示词。可在「参数与连接」调整世界书预算占比。`);
     templates.activationClosed = true;
+    const hostEventAt = phaseAt();
     await templates.emitWorldInfoActivated(activatedEntries);
     templates.syncInPlaceMessageContent();
     await templates.hostEvent('generate_before_combine_prompts');
+    phaseEnd('pluginHooksMs', hostEventAt);
     templates.syncInPlaceMessageContent();
     // Tavern selects entries by descending priority, then prepends each entry to its output bucket.
     const bucketOrder = activatedEntries.slice().reverse();
@@ -355,6 +428,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
 
     let expandedHistory: AssembledChatMessage[] | undefined;
     const expandHistory = async (): Promise<AssembledChatMessage[]> => {
+        const at = phaseAt();
         const output: AssembledChatMessage[] = [];
         const history = selectedHistory;
         const sourceIds = new Set<string>();
@@ -377,11 +451,18 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
                 continue;
             }
             const nodeId = historyId(message);
+            const contextAt = phaseAt();
             const prepare = () => templates.prepare(message.content, history.length - 1 - index, message.role, 'prompt', intercepted);
             const preparedText = nodeId ? await templates.withMessageContext(nodeId, async () => prepare()) : prepare();
+            const cleanupAt = phaseAt();
             const sourceId = nodeId && !sourceIds.has(nodeId) ? nodeId : `${intercepted ? 'intercepted' : 'helper'}_history_${index}`;
             const depth = history.length - 1 - index;
             const content = !helper && nodeId ? workingHistoryText(preparedText,depth,policy) : preparedText;
+            if (historyTiming) {
+                historyTiming.prepared++;
+                historyTiming.contextMs += cleanupAt - contextAt;
+                historyTiming.cleanupMs += performance.now() - cleanupAt;
+            }
             if (!helper && nodeId && depth >= 2) oldHistoryDepths.set(sourceId,depth);
             const tokens = countTokens(content);
             sourceIds.add(sourceId);
@@ -394,6 +475,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
             const content = templates.prepare(helperUserInput, 0, 'user');
             if (content) { const tokens = countTokens(content); output.push({ role: 'user', content, sourceId: 'helper_user_input', sourceLabel: '临时用户输入', tokens, estimatedTokens: tokens }); }
         }
+        phaseEnd('historyTokenizeMs', at);
         return output;
     };
     const slots = preset.promptSlots || preset.prompts || [];
@@ -586,6 +668,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
 
     const hasHistorySlot = slots.some((s) => s.identifier === 'chatHistory' || s.identifier === 'chat_history');
     expandedHistory ??= hasHistorySlot || helper?.raw ? [] : await expandHistory();
+    const historyBudgetAt = phaseAt();
     if (helper && !helper.raw && !expandedHistory.some(message => message.sourceId === 'helper_user_input') && helperUserInput) {
         const content = templates.prepare(helperUserInput, 0, 'user');
         const tokens = countTokens(content);
@@ -645,15 +728,20 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
             return !group || keptGroups.has(group);
         });
     }
+    phaseEnd('historyTokenizeMs', historyBudgetAt);
+    if (historyTiming) historyTiming.budgetMs += performance.now() - historyBudgetAt;
     // Preserve individual template/history contexts until all author text is evaluated.
     const sendingMessages = formatPresetMessages(preparedMessages, { ...preset, rawData: { ...preset.rawData, squash_system_messages: false } },
         historySpeakers, userName, character.name);
+    const promptReadyAt = phaseAt();
     let finalMessages = await templates.promptReady(sendingMessages);
+    phaseEnd('pluginHooksMs', promptReadyAt);
     templates.regex.deactivate({ basic: true });
     const preparedById = new Map(preparedMessages.map(message => [message.sourceId, message]));
     const finalCategories = new WeakMap(finalMessages.map(message => [message, categories.get(preparedById.get(message.sourceId)!)]));
     templates.injections.forceOutlet = true;
     let collectPrompts = generateBefore;
+    const renderAt = phaseAt();
     await templates.withEnvironment({ runType: 'generate', isDryRun: false, generateType: input.generationType ?? 'normal', generateData: finalMessages }, async () => {
         await templates.beginStage();
         for (const [index, message] of finalMessages.entries()) {
@@ -665,7 +753,11 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
                     : templates.finish(await templates.render(message.content, `generate:${index}`, {}, undefined, { generate: true, role: message.role }));
             }
             const oldDepth = oldHistoryDepths.get(message.sourceId);
-            if (oldDepth !== undefined && message.content !== original?.content) message.content = workingHistoryText(message.content,oldDepth,policy);
+            if (oldDepth !== undefined && message.content !== original?.content) {
+                const cleanupAt = phaseAt();
+                message.content = workingHistoryText(message.content,oldDepth,policy);
+                if (historyTiming) historyTiming.cleanupMs += performance.now() - cleanupAt;
+            }
             const after = await templates.loader('generate_after', index, message.content, collectPrompts + before + message.content, expandWorldInfo);
             message.content = before + message.content + after;
             collectPrompts += message.content;
@@ -682,6 +774,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
     finalMessages = await templates.withEnvironment({ runType: 'generate', isDryRun: false, generateType: input.generationType ?? 'normal', generateData: finalMessages }, async () => {
         return injectTemplateEntries(finalMessages, await templates.injectionEntries(), (entry, role) => templates.withWorldInfo(entry, () => templates.expand(parseWorldInfoDecorators(entry.content).content, entry.depth, role, 'world_info', `inject:${entry.world}:${entry.uid}`)), warning => templates.warnings.add(warning));
     });
+    phaseEnd('templateFinalPassMs', renderAt);
     templates.injections.forceOutlet = false;
     const outlets = new Map<string, string>();
     for (const entry of activatedEntries.filter(entry => entry.position === 'outlet')) {
@@ -696,14 +789,18 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
     }
     if (preset.rawData?.squash_system_messages && !arcMessages.length && !memory?.facts?.length) finalMessages = formatPresetMessages(finalMessages,
         { ...preset, rawData: { squash_system_messages: true } }, new Map(), userName, character.name);
+    const requestReadyAt = phaseAt();
     const outgoing = await templates.requestReady(finalMessages);
     finalMessages = await templates.generationDataReady(outgoing.messages);
+    phaseEnd('pluginHooksMs', requestReadyAt);
+    const guardAt = phaseAt();
     for (const message of finalMessages) {
         if (literals) message.content = literals.reveal(message.content);
         message.tokens = message.estimatedTokens = tokenizer(message.content);
     }
     const finalModel = outgoing.generationSettings?.model ?? input.modelName;
-    const finalCount = guardCounter(finalModel, input.tokenizer, finalModel === input.modelName ? tokenizer : await prepareTokenCounter(finalModel, input.tokenizer));
+    const finalCount = guardCounter(finalModel, input.tokenizer, finalModel === input.modelName ? tokenizer : await prepareTokenCounter(finalModel, input.tokenizer, historyTiming));
+    const finalBudgetAt = phaseAt();
     const ledger = ledgerMessages(memory?.facts ?? [], finalCount);
     if (ledger.pinsOverflow) templates.warnings.add('钉选事实超过单轮事实账预算，部分未发送；所有钉选仍保存在账本。');
     const memoryMessages = [...arcMessages, ...ledger.messages];
@@ -739,6 +836,8 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
     }
     templates.injections.advance();
     trim();
+    if (historyTiming) historyTiming.budgetMs += performance.now() - finalBudgetAt;
+    phaseEnd('historyTokenizeMs', guardAt);
     templates.regex.deactivate({ generate: true, basic: true });
     const totalTokens = finalMessages.reduce((acc, m) => acc + m.tokens, 0);
     const categoryTokens = (category: string) => finalMessages.reduce((total, message) => total + (finalCategories.get(message) === category ? message.tokens : 0), 0);
@@ -753,7 +852,6 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         compatibilityWarnings: [...templates.warnings],
         activatedLorebookEntries: literals ? activatedEntries.map(entry => ({ ...entry, content: literals.reveal(entry.content) })) : activatedEntries,
         nextTimedStates: scanResult.nextTimedStates,
-        ...templates.changes(),
         tokenUsage: {
             system: Math.max(0, totalTokens - finalHistoryTokens - finalLorebookTokens - finalCharTokens),
             lorebook: finalLorebookTokens,

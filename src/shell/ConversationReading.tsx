@@ -109,6 +109,12 @@ export function ConversationReading({
         setReplyPosition(previous => (previous.id === replyId && previous.mode === mode ? previous : { id: replyId, mode }));
     }, [replyId]);
 
+    // VirtualChatStream rows are memoized, so these must keep a stable identity.
+    const getChatMessages = useCallback(() => getActiveChatMessages(workspaceStore.getState()), []);
+    const setChatMessage = useCallback((floorOrId: unknown, newContent: string) => editChatMessage(String(floorOrId), newContent), []);
+    const getWorldbook = useCallback(() => activeLorebooks.flatMap((w) => w.entries), [activeLorebooks]);
+    const replaceWorldbook = useCallback((entries: unknown) => Array.isArray(entries) && replaceActiveWorldbookEntries(entries), []);
+
     const showJumpPill = activeJumpMode !== 'none' && jumpReveal;
     const displayMode = activeJumpMode !== 'none' ? activeJumpMode : lastJumpMode;
 
@@ -145,10 +151,10 @@ export function ConversationReading({
                 onSwipeMessage={swipeChatMessage}
                 onTriggerSlash={runSlashCommand}
                 onRequestGenerate={requestGenerate}
-                onGetChatMessages={() => getActiveChatMessages(workspaceStore.getState())}
-                onSetChatMessage={(floorOrId, newContent) => editChatMessage(String(floorOrId), newContent)}
-                onGetWorldbook={() => activeLorebooks.flatMap((w) => w.entries)}
-                onReplaceWorldbook={(entries) => Array.isArray(entries) && replaceActiveWorldbookEntries(entries)}
+                onGetChatMessages={getChatMessages}
+                onSetChatMessage={setChatMessage}
+                onGetWorldbook={getWorldbook}
+                onReplaceWorldbook={replaceWorldbook}
             />}
             <button
                 type="button"

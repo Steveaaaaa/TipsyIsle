@@ -58,8 +58,10 @@ function persistVariables(): void {
 }
 registerSnapshotSource('scoped_variables', () => scopedVariableStore.getState());
 
-export async function hydrateScopedVariables(): Promise<void> {
-    const saved = await platformStorage.loadSnapshot<Partial<ScopedVariableState> | null>('scoped_variables', null);
+export async function hydrateScopedVariables(preloaded?: Partial<ScopedVariableState> | null): Promise<void> {
+    const saved = preloaded === undefined
+        ? await platformStorage.loadSnapshot<Partial<ScopedVariableState> | null>('scoped_variables', null)
+        : preloaded;
     if (!saved || typeof saved !== 'object') return;
     const chat = normalizeMvuVariableMap(saved.chat ?? {});
     const message = normalizeMvuVariableMap(saved.message ?? {});

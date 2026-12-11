@@ -10,6 +10,7 @@ import { getSchemaValues, schemaRegistryStore } from '../../registry/schema-regi
 import { DEFAULT_RESPONSE_TOKENS } from '../../core/generation-defaults';
 import { scopedVariableStore, resolveMergedVariables, getScopedVariables } from '../scoped-variable-store';
 import { CompatibilityConnectionChangedError } from '../../compatibility/runtime-client';
+import { templateAssetFields, type TemplateAssets } from '../../compatibility/template-transport';
 import type { PromptInjection } from '../../compatibility/contracts';
 import { readExtensionVariables } from '../../compatibility/extension-variables';
 import type { AssembledPromptResult, NormalizedCharacterCard } from '../../types';
@@ -20,10 +21,11 @@ import { renderFeatures, requiresMessageTemplates } from './render-requirements'
 import { globalRegexes } from '../global-regex-store';
 import { defaultWorldinfoSettings } from '../../pipeline/worldinfo-settings';
 import { resolvedQuickReplyConfig } from '../../sandbox/quick-reply';
-import { workspaceStore } from './state';
+import { workspaceStore, type WorkspaceState } from './state';
+import { withoutStoreNotifications } from '../reactive-store';
 import { getActivePreset, getActiveLorebooks, getCharacterWorldbooks, getActiveCharacter, getActivePersona, getAvailableWorldbooks, getWorldbookGroups } from './library';
 import { setStatusBanner } from './notice';
-import { getEffectiveMvuSettings, getActiveChatMessages, authorMessageRevision } from './queries';
+import { getEffectiveMvuSettings, getActiveChatMessages, authorMessageRevision, preserveAuthorMessageRevision } from './queries';
 import { formatMessageWithoutTemplate } from './message-format';
 import { persistWorkspaceNow } from './storage';
 
@@ -88,6 +90,8 @@ let promptCatalogSource: NormalizedCharacterCard[] | undefined;
 
 let promptCatalog: NormalizedCharacterCard[] = [];
 
+const promptMessages = new WeakMap<WorkspaceState['messages'][number], WorkspaceState['messages'][number]>();
+
 let preparationSources: unknown[] = [];
 
 let cachedPreparationKey = '';
@@ -106,8 +110,10 @@ function knownPreparationKey() {
     return cachedPreparationKey && preparationDependencies().every((value, index) => value === preparationSources[index]) ? cachedPreparationKey : '';
 }
 
-export function createPromptAssemblyInput(injections: PromptInjection[] = [], clone = true): AssemblePromptInput {
+export function createPromptAssemblyInput(injections: PromptInjection[] = [], clone: boolean | 'share-assets' = true): AssemblePromptInput {
     const state = workspaceStore.getState();
+    const path = getActiveChatMessages(state);
+    const messageScopes = scopedVariableStore.getState().message;
     const character = getActiveCharacter(state);
     const preset = getActivePreset(state);
     const lorebooks = getActiveLorebooks(state);
@@ -143,7 +149,15 @@ export function createPromptAssemblyInput(injections: PromptInjection[] = [], cl
         characterWorldbooks: binding,
         worldbookGroups: getWorldbookGroups(state),
         sceneMemory: memory && { branchId: memory.branchId, arcs: schemaValues['memory.profile'] ? memory.loose.map(({factChanges, ...arc}) => arc) : [], volumes: schemaValues['memory.profile'] ? memory.volumes : [], facts: memory.facts },
-        messages: getActiveChatMessages(state).map(({ volumes, ledgerEntries, sceneArcs, branchBases, branchStates, nativePluginOpeningRoutes, nativePluginReplies, luminaDirections, nativeAttachments, ...node }) => ({ ...node, content: routeContent(node, state.chatMetadata) })),
+        messages: path.map(source => {
+            const content = routeContent(source, state.chatMetadata);
+            const cached = clone === 'share-assets' ? promptMessages.get(source) : undefined;
+            if (cached?.content === content) return cached;
+            const { volumes, ledgerEntries, sceneArcs, branchBases, branchStates, nativePluginOpeningRoutes, nativePluginReplies, luminaDirections, nativeAttachments, ...node } = source;
+            const projected = { ...node, content };
+            if (clone === 'share-assets') promptMessages.set(source, projected);
+            return projected;
+        }),
         chatMetadata: state.chatMetadata?.[hostHiddenKey] ? { [hostHiddenKey]: state.chatMetadata[hostHiddenKey] } : undefined,
         userName: state.userName,
         persona: getActivePersona(state),
@@ -161,9 +175,8 @@ export function createPromptAssemblyInput(injections: PromptInjection[] = [], cl
         initialBaseVariables: { ...getScopedVariables('preset', { presetId: preset.id }), ...getScopedVariables('character', { characterId: character.id }) },
         initialGlobalVariables: getScopedVariables('global'),
         initialLocalVariables: getScopedVariables('chat', { chatId: state.activeChatId }),
-        initialMessageVariables: Object.fromEntries(getActiveChatMessages(state)
-            .filter(message => Object.hasOwn(scopedVariableStore.getState().message, message.id))
-            .map(message => [message.id, getScopedVariables('message', { messageId: message.id })])),
+        initialMessageVariables: Object.fromEntries(path.filter(message => Object.hasOwn(messageScopes, message.id))
+            .map(({ id }) => [id, clone === 'share-assets' ? messageScopes[id] : getScopedVariables('message', { messageId: id })])),
         scanDepth: Number(schemaValues['lorebook.scan_depth'] ?? 6),
         maxRecursionSteps: Number(schemaValues['lorebook.max_recursion_steps'] ?? 4),
         injections,
@@ -183,12 +196,32 @@ export function createPromptAssemblyInput(injections: PromptInjection[] = [], cl
     input.templatePreparationKey = cachedPreparationKey;
     if (!clone) return input;
     const { initialMessageVariables, ...rest } = input;
+    if (clone === 'share-assets') {
+        // The host replaces these store snapshots on edit. postMessage takes the first
+        // copy in the frame, which detaches its cached assets before running author code.
+        const assets: Partial<TemplateAssets> = {};
+        for (const field of templateAssetFields) {
+            Object.assign(assets, { [field]: rest[field] });
+            delete (rest as Partial<TemplateAssets>)[field];
+        }
+        const { messages, ...other } = rest;
+        return { ...structuredClone(other), ...assets as TemplateAssets, messages, initialMessageVariables };
+    }
     return { ...structuredClone(rest), initialMessageVariables };
 }
 
 const messageTemplateCache = new Map<string, { content: string; swipe: number; signature: string; formatted: string }>();
+let messageTemplateCacheRevision = 0;
 
 export function readMessageTemplate(id: string) { return messageTemplateCache.get(id); }
+export function readMessageTemplateCacheRevision() { return messageTemplateCacheRevision; }
+
+function clearMessageTemplateCache() {
+    if (!messageTemplateCache.size) return false;
+    messageTemplateCache.clear();
+    messageTemplateCacheRevision++;
+    return true;
+}
 
 let preloadSignature = '';
 
@@ -204,7 +237,7 @@ export function connectTemplateCommit(commit: typeof templateCommit) { templateC
 
 export function invalidateTemplateEnvironment(): void {
     preloadSignature = '';
-    messageTemplateCache.clear();
+    clearMessageTemplateCache();
 }
 
 function templateSignature(input: AssemblePromptInput) {
@@ -237,16 +270,23 @@ function contentFingerprint(content: string) {
     return `${content.length}:${left >>> 0}:${right >>> 0}`;
 }
 
-export async function ensureTemplatePreload(force = false): Promise<void> {
+interface TemplatePreloadTiming { inputMs: number; requestMs: number; commitMs: number; runs: number }
+export interface TemplateLifecycleTiming extends TemplatePreloadTiming { preloadMs: number; renderMs: number }
+
+export async function ensureTemplatePreload(force = false, timing?: TemplatePreloadTiming): Promise<void> {
     if (workspaceStore.getState().sessionKind === 'free') return;
     if (!force && preloadSignature && knownPreparationKey() === preloadSignature) return;
-    let input = createPromptAssemblyInput([], false);
+    let inputAt = timing ? performance.now() : 0;
+    let input = createPromptAssemblyInput([], 'share-assets');
+    if (timing) timing.inputMs += performance.now() - inputAt;
     let signature = templateSignature(input);
     if (!force && preloadSignature === signature) return;
     if (preloadJob) {
         try { await preloadJob.promise; }
         catch (error) { if (!(error instanceof TemplateInputChangedError) && !(error instanceof CompatibilityConnectionChangedError)) throw error; }
-        input = createPromptAssemblyInput([], false);
+        inputAt = timing ? performance.now() : 0;
+        input = createPromptAssemblyInput([], 'share-assets');
+        if (timing) timing.inputMs += performance.now() - inputAt;
         signature = templateSignature(input);
         if (!force && preloadSignature === signature) return;
     }
@@ -254,8 +294,12 @@ export async function ensureTemplatePreload(force = false): Promise<void> {
         input = { ...input };
         input.templateTask = { type: 'preload' };
         input.templateForcePreload = force;
+        const requestAt = timing ? performance.now() : 0;
         const result = await runPromptPipelineAsync(input, undefined, true);
+        const commitAt = timing ? performance.now() : 0;
+        if (timing) { timing.requestMs += commitAt - requestAt; timing.runs++; }
         await templateCommit(result, input);
+        if (timing) timing.commitMs += performance.now() - commitAt;
         preloadSignature = signature;
         if (result.compatibilityWarnings?.length) setStatusBanner(result.compatibilityWarnings[0]);
     })();
@@ -281,8 +325,21 @@ async function renderMessageTemplateBatch(): Promise<void> {
     let changed = false;
     let processed = false;
     const session = workspaceStore.getState().activeChatId;
+    // The marker has to reach the tree before anything reads it for durability: a save
+    // switch archives the live messages, and a chat reopened without its marker re-runs
+    // the templates against the plot variables. Muting keeps the write out of the
+    // notification stream, and preserving the author revision stops the compatibility
+    // host from re-snapshotting and rescheduling the pass once per floor.
+    const markRendered = (nodeId: string, swipe: number, fingerprint: string) => {
+        const before = workspaceStore.getState().messages;
+        withoutStoreNotifications(() => workspaceStore.setState(draft => {
+            const target = draft.messages.find(message => message.id === nodeId);
+            if (target) target.extra = { ...target.extra, tipsy_template_render: { ...(target.extra?.tipsy_template_render as object ?? {}), [swipe]: fingerprint } };
+        }));
+        preserveAuthorMessageRevision(before, workspaceStore.getState().messages);
+    };
     try {
-        if (!requiresMessageTemplates(true)) { changed = messageTemplateCache.size > 0; messageTemplateCache.clear(); return; }
+        if (!requiresMessageTemplates(true)) { changed = clearMessageTemplateCache(); return; }
         await ensureTemplatePreload();
         let input: AssemblePromptInput | undefined;
         let inputKey = '';
@@ -290,7 +347,7 @@ async function renderMessageTemplateBatch(): Promise<void> {
         const refreshInput = () => {
             const key = templateLifecycleKey();
             if (!input || key !== inputKey) {
-                input = createPromptAssemblyInput([], false);
+                input = createPromptAssemblyInput([], 'share-assets');
                 signature = renderSignature(input);
                 inputKey = key;
             }
@@ -312,7 +369,7 @@ async function renderMessageTemplateBatch(): Promise<void> {
             if (!byId.has(node.id)) continue;
             const features = renderFeatures();
             if (features.depth_limit >= 0 && activeMessages.length - 1 - node.floor > features.depth_limit) {
-                if (messageTemplateCache.delete(node.id)) changed = true;
+                if (messageTemplateCache.delete(node.id)) { messageTemplateCacheRevision++; changed = true; }
                 continue;
             }
             const currentInput = refreshInput();
@@ -325,33 +382,36 @@ async function renderMessageTemplateBatch(): Promise<void> {
             const result = await runPromptPipelineAsync(taskInput, undefined, true);
             await templateCommit(result, taskInput);
             currentPath();
-            const current = byId.get(node.id)!;
+            const current = byId.get(node.id);
+            if (!current) continue;
             fingerprint = contentFingerprint(current.content);
             if (previous?.[node.activeSwipeIndex] !== fingerprint) {
-                workspaceStore.setState(draft => {
-                    draft.messages = draft.messages.map(target => target.id === node.id ? { ...target,
-                        extra: { ...target.extra, tipsy_template_render: { ...(target.extra?.tipsy_template_render as object ?? {}), [node.activeSwipeIndex]: fingerprint } } } : target);
-                });
+                markRendered(node.id, node.activeSwipeIndex, fingerprint);
                 processed = true;
             }
             refreshInput();
             messageTemplateCache.set(node.id, { content: current.content, swipe: current.activeSwipeIndex, signature, formatted: result.templateContent ?? formatMessageWithoutTemplate(current) });
+            messageTemplateCacheRevision++;
             changed = true;
             if (result.compatibilityWarnings?.length) setStatusBanner(result.compatibilityWarnings[0]);
         }
         const active = new Set(getActiveChatMessages().map(node => node.id));
-        for (const key of messageTemplateCache.keys()) if (!active.has(key)) messageTemplateCache.delete(key);
-        if (processed) await persistWorkspaceNow();
+        for (const key of messageTemplateCache.keys()) if (!active.has(key)) { messageTemplateCache.delete(key); messageTemplateCacheRevision++; }
+        if (processed && workspaceStore.getState().activeChatId === session) await persistWorkspaceNow();
     } finally {
         if (changed) workspaceStore.setState(draft => { draft.templateRenderRevision++; });
     }
 }
 
-export async function refreshTemplateLifecycle(): Promise<boolean> {
+export async function refreshTemplateLifecycle(timing?: TemplateLifecycleTiming): Promise<boolean> {
     if (workspaceStore.getState().isGenerating) return false;
     try {
-        await ensureTemplatePreload();
+        const preloadAt = timing ? performance.now() : 0;
+        await ensureTemplatePreload(false, timing);
+        const renderAt = timing ? performance.now() : 0;
+        if (timing) timing.preloadMs += renderAt - preloadAt;
         await refreshMessageTemplates();
+        if (timing) timing.renderMs += performance.now() - renderAt;
         return true;
     } catch (error) {
         // A background render may be superseded by author writes (e.g. opening

@@ -4,6 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { once } from 'node:events';
+import { gzip } from 'node:zlib';
+import { promisify } from 'node:util';
 import { manageExtension } from './extensions.mjs';
 import { extensionMediaRequest } from './extension-media.mjs';
 import { requestComfyEndpoint } from './comfy-transport.mjs';
@@ -16,6 +18,7 @@ import { peerTimeoutMs, peerTimeoutMessage } from '../src/core/sync/lan-deadline
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.join(__dirname, '..', 'data');
+const gzipJson = promisify(gzip);
 export function createGateway({ databasePath = path.join(DATA_DIR, 'tipsy-isle.sqlite') } = {}) {
 if (databasePath !== ':memory:') fs.mkdirSync(path.dirname(databasePath), { recursive: true });
 const db = new DatabaseSync(databasePath);
@@ -153,12 +156,21 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/api/tipsy-isle/kv-batch' && req.method === 'POST') {
-    const { keys } = JSON.parse(await readBody(req));
-    const values = Object.fromEntries(keys.map(key => {
-      const row = getStmt.get(key);
-      return [key, row ? JSON.parse(row.value) : null];
-    }));
-    res.end(JSON.stringify({ values })); return;
+    const { keys, compress } = JSON.parse(await readBody(req));
+    if (!Array.isArray(keys) || !keys.every(key => typeof key === 'string')) throw new Error('Invalid snapshot keys');
+    // Storage writes already encode complete JSON values. Forward them without
+    // materializing and re-encoding the message history on the gateway thread.
+    const fields = keys.map(key => `${JSON.stringify(key)}:${getStmt.get(key)?.value ?? 'null'}`);
+    const json = `{"values":{${fields.join(',')}}}`;
+    if (compress === true && json.length >= 32768 && /(?:^|,\s*)gzip\s*(?:,|$)/i.test(req.headers['accept-encoding'] ?? '')) {
+      const body = await gzipJson(json, { level: 1 });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip' });
+      res.end(body);
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(json);
+    }
+    return;
   }
   if (url.pathname === '/api/tipsy-isle/kv-batch' && req.method === 'PUT') {
     const body = JSON.parse((await readBody(req)) || '{}');

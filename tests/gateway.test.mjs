@@ -22,6 +22,14 @@ test('gateway survives malformed storage JSON and still persists snapshots', asy
   assert.equal(saved.status, 200);
   const restored = await fetch(`${base}/api/tipsy-isle/kv/test`).then(r => r.json());
   assert.deepEqual(restored.value, { messages: ['hello'] });
+  const batch = await fetch(`${base}/api/tipsy-isle/kv-batch`, { method: 'POST', body: JSON.stringify({ keys: ['test', 'missing"key'] }) }).then(r => r.json());
+  assert.deepEqual(batch.values, { test: restored.value, 'missing"key': null });
+  const large = { text: '旧路线🌙'.repeat(16000) };
+  assert.ok((await fetch(`${base}/api/tipsy-isle/kv/story`, { method: 'PUT', body: JSON.stringify({ value: large }) })).ok);
+  const compressed = await fetch(`${base}/api/tipsy-isle/kv-batch`, { method: 'POST', headers: { 'Accept-Encoding': 'gzip' },
+    body: JSON.stringify({ keys: ['story', 'missing'], compress: true }) });
+  assert.equal(compressed.headers.get('content-encoding'), 'gzip');
+  assert.deepEqual(await compressed.json(), { values: { story: large, missing: null } });
 });
 
 test('gateway accepts full completion URL and forwards JSON completion settings', async (t) => {

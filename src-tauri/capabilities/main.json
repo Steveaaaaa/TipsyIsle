@@ -23,6 +23,7 @@
     },
     "core:app:allow-exit",
     "allow-tipsy-kv-get",
+    "allow-tipsy-kv-get-chunk",
     "allow-tipsy-kv-set-many",
     "allow-tipsy-runtime-info",
     "allow-tipsy-tdb-hook-answer",

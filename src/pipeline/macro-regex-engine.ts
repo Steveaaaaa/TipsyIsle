@@ -231,6 +231,8 @@ export function evaluateMacros(rawText: string, ctx: MacroContext): string {
 }
 
 const compiledRegexes = new Map<string, RegExp>();
+const thinkingCleanup = String.raw`(?:<(thinking|think|dice_calculation|review|draft)>.*?<\/\1>\n?|(?:(?!<thinking>)[\s\S])*?<\/thinking>\n?|<[|｜](?:begin|over)[|｜]>)`;
+const thinkingCleanupEnd = /<\/(?:thinking|think|dice_calculation|review|draft)>\n?|<[|｜](?:begin|over)[|｜]>/g;
 /** SillyTavern SCRIPT_TYPES order: GLOBAL, PRESET, SCOPED.
  * Preset filters must run before character rules expand text into HTML. */
 export function orderedRegexScripts(global: RegexScriptRule[] = [], preset: RegexScriptRule[] = [], character: RegexScriptRule[] = []): RegexScriptRule[] {
@@ -283,6 +285,14 @@ export function applyRegexScripts(
                 } else pattern = expand(pattern);
             }
             const regex = compiledRegex(pattern);
+            if (regex.source === thinkingCleanup && regex.flags === 'gs' && !rule.replaceString) {
+                // This imported rule can only match through one of these endings.
+                // Leave the suffix intact and use the original regex on the prefix.
+                let end = 0;
+                for (const match of current.matchAll(thinkingCleanupEnd)) end = match.index + match[0].length;
+                if (end) current = current.slice(0, end).replace(regex, '') + current.slice(end);
+                continue;
+            }
             current = current.replace(regex, (...args: any[]) => {
                 const named = typeof args.at(-1) === 'object' ? args.at(-1) : {};
                 const captureCount = args.length - (typeof args.at(-1) === 'object' ? 3 : 2);

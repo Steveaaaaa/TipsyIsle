@@ -1,5 +1,12 @@
-﻿param([ValidateSet('init','build','dev','native','package')][string]$Action = 'build')
+﻿param(
+    [ValidateSet('init','build','dev','native','package')][string]$Action = 'build',
+    [ValidateSet('aarch64','x86_64')][string]$Target = 'aarch64'
+)
 $ErrorActionPreference = 'Stop'
+$rustTarget = "$Target-linux-android"
+$targetEnv = $rustTarget.Replace('-', '_')
+$abi = if ($Target -eq 'aarch64') { 'arm64-v8a' } else { 'x86_64' }
+$arch = if ($Target -eq 'aarch64') { 'arm64' } else { 'x86_64' }
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $projectRoot
 $tools = Join-Path $projectRoot '.runtime\android-tools'
@@ -34,7 +41,7 @@ if ($Action -eq 'init') {
     exit $LASTEXITCODE
 }
 if ($Action -eq 'dev') {
-    & node node_modules/@tauri-apps/cli/tauri.js android dev --target aarch64
+    & node node_modules/@tauri-apps/cli/tauri.js android dev --target $Target
     exit $LASTEXITCODE
 }
 if ($Action -in @('build', 'package') -and !(Test-Path -LiteralPath 'src-tauri/gen/android/keystore.properties' -PathType Leaf)) {
@@ -48,15 +55,16 @@ if ($Action -eq 'build') {
 }
 if ($Action -ne 'package') {
     $llvm = "$env:NDK_HOME\toolchains\llvm\prebuilt\windows-x86_64\bin"
-    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$llvm\aarch64-linux-android26-clang.cmd"
-    $env:CC_aarch64_linux_android = "$llvm\aarch64-linux-android26-clang.cmd"
-    $env:AR_aarch64_linux_android = "$llvm\llvm-ar.exe"
+    $linker = "$llvm\${rustTarget}26-clang.cmd"
+    Set-Item -LiteralPath "Env:CARGO_TARGET_$($targetEnv.ToUpperInvariant())_LINKER" -Value $linker
+    Set-Item -LiteralPath "Env:CC_$targetEnv" -Value $linker
+    Set-Item -LiteralPath "Env:AR_$targetEnv" -Value "$llvm\llvm-ar.exe"
     $env:WRY_ANDROID_PACKAGE = 'com.xiaoleng.tipsyisle'
     $env:WRY_ANDROID_LIBRARY = 'tipsy_isle_lib'
     $env:TAURI_ANDROID_PACKAGE_UNESCAPED = 'com.xiaoleng.tipsyisle'
     $env:TAURI_ANDROID_PROJECT_PATH = "$projectRoot\src-tauri\gen\android"
     $env:WRY_ANDROID_KOTLIN_FILES_OUT_DIR = "$env:TAURI_ANDROID_PROJECT_PATH\app\src\main\java\com\xiaoleng\tipsyisle\generated"
-    & cargo build --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --release --lib --features custom-protocol --locked
+    & cargo build --manifest-path src-tauri/Cargo.toml --target $rustTarget --release --lib --features custom-protocol --locked
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 if ($Action -eq 'native') { exit 0 }
@@ -74,13 +82,14 @@ Set-Content -LiteralPath "$projectRoot/src-tauri/gen/android/app/tauri.propertie
     "tauri.android.versionCode=$versionCode"
 )
 # Ordinary file copy supports Windows without symbolic-link privileges.
-$destination = "$projectRoot\src-tauri\gen\android\app\src\main\jniLibs\arm64-v8a"
+$destination = "$projectRoot\src-tauri\gen\android\app\src\main\jniLibs\$abi"
 New-Item -ItemType Directory -Force -Path $destination | Out-Null
-Copy-Item -LiteralPath "$projectRoot\src-tauri\target\aarch64-linux-android\release\libtipsy_isle_lib.so" -Destination "$destination\libtipsy_isle_lib.so" -Force
-& "$projectRoot\src-tauri\gen\android\gradlew.bat" -p "$projectRoot\src-tauri\gen\android" :app:assembleArm64Release -x :app:rustBuildArm64Release -PtargetList=aarch64 -ParchList=arm64 -PabiList=arm64-v8a --console=plain --no-daemon
+Copy-Item -LiteralPath "$projectRoot\src-tauri\target\$rustTarget\release\libtipsy_isle_lib.so" -Destination "$destination\libtipsy_isle_lib.so" -Force
+$flavor = $arch.Substring(0, 1).ToUpperInvariant() + $arch.Substring(1)
+& "$projectRoot\src-tauri\gen\android\gradlew.bat" -p "$projectRoot\src-tauri\gen\android" ":app:assemble${flavor}Release" -x ":app:rustBuild${flavor}Release" "-PtargetList=$Target" "-ParchList=$arch" "-PabiList=$abi" --console=plain --no-daemon
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$apk = "$projectRoot\src-tauri\gen\android\app\build\outputs\apk\arm64\release\app-arm64-release.apk"
+$apk = "$projectRoot\src-tauri\gen\android\app\build\outputs\apk\$arch\release\app-$arch-release.apk"
 New-Item -ItemType Directory -Force -Path "$projectRoot\releases" | Out-Null
-$release = "$projectRoot\releases\TipsyIsle-$version-android-arm64.apk"
+$release = "$projectRoot\releases\TipsyIsle-$version-android-$arch.apk"
 Copy-Item -LiteralPath $apk -Destination $release -Force
 Write-Output "APK: $release"

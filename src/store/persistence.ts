@@ -1,4 +1,4 @@
-import { platformStorage } from '../core/platform-bridge';
+import { platformStorage, type SnapshotSaveTiming } from '../core/platform-bridge';
 import { diagnosticErrorKind, recordDiagnostic } from '../core/diagnostics';
 
 const sources = new Map<string, () => unknown>();
@@ -33,9 +33,11 @@ function changedSnapshots(): Record<string, unknown> {
         return same ? [] : [[key, value]];
     }));
 }
-async function saveChangedSnapshots(extra: Record<string, unknown> = {}, track = true): Promise<Record<string, unknown>> {
+async function saveChangedSnapshots(extra: Record<string, unknown> = {}, track = true, timing?: SnapshotSaveTiming): Promise<Record<string, unknown>> {
+    const at = timing ? performance.now() : 0;
     const snapshots = { ...changedSnapshots(), ...extra };
-    try { await platformStorage.saveSnapshots(snapshots, track); }
+    if (timing) timing.prepareMs += performance.now() - at;
+    try { await platformStorage.saveSnapshots(snapshots, track, undefined, undefined, timing); }
     catch (error) {
         recordDiagnostic('保存', '写入本地数据', '失败', { code: diagnosticErrorKind(error) });
         throw error;
@@ -43,6 +45,9 @@ async function saveChangedSnapshots(extra: Record<string, unknown> = {}, track =
     for (const [key, value] of Object.entries(snapshots)) savedSources.set(key, value);
     return snapshots;
 }
+
+/** Phase totals for one state transaction. Reporting only; ordering and rollback are unchanged. */
+export interface PersistenceTiming { pendingWaitMs: number; publishMs: number; saveMs: number; snapshot: SnapshotSaveTiming }
 
 /** Keep dependent durable operations ordered while preserving rejection to callers. */
 export function enqueuePersistentOperation<T>(run: () => Promise<T>): Promise<T> {
@@ -55,17 +60,23 @@ export function enqueuePersistentOperation<T>(run: () => Promise<T>): Promise<T>
  * published. Saves requested during IO are sampled again after the outcome. */
 export async function persistStateTransaction(publish: () => void, rollback: () => void, replica?: {
     snapshots: Record<string, unknown>; committed: (snapshots: Record<string, unknown>) => void;
-}, localExtras?: Record<string, unknown>): Promise<void> {
+}, localExtras?: Record<string, unknown>, timing?: PersistenceTiming): Promise<void> {
+    const waitAt = timing ? performance.now() : 0;
     if (pending) await pending;
+    if (timing) timing.pendingWaitMs += performance.now() - waitAt;
     if (suspended) throw new Error('工作区仍在恢复数据，暂不能提交状态事务');
     const publication = { publishing: true, own: [] as SaveWaiter[], later: [] as SaveWaiter[] };
     activePublication = publication;
     suspended++;
     try {
+        const publishAt = timing ? performance.now() : 0;
         publish();
         publication.publishing = false;
         dirty = false;
-        const snapshots = await saveChangedSnapshots(replica?.snapshots ?? localExtras, !replica);
+        if (timing) timing.publishMs += performance.now() - publishAt;
+        const saveAt = timing ? performance.now() : 0;
+        const snapshots = await saveChangedSnapshots(replica?.snapshots ?? localExtras, !replica, timing?.snapshot);
+        if (timing) timing.saveMs += performance.now() - saveAt;
         replica?.committed(snapshots);
         publication.own.forEach(waiter => waiter.resolve());
     } catch (error) {

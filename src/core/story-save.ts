@@ -115,13 +115,15 @@ export function restoreStoryResources(source: ArchivedChat, sourceCard: Normaliz
     const swipes = new Map(source.messages.flatMap(node => node.swipes.map((_, i) => [swipeId(node, i), `${ids.get(node.id)}:${i}`] as const)));
     const remap = <T>(values: Record<string, T> | undefined, keys: Map<string, string>) => Object.fromEntries(Object.entries(values ?? {}).flatMap(([key, value]) => keys.has(key) ? [[keys.get(key)!, value]] : []));
     const personaIds = new Map<string, string>();
+    const mappings = new WeakMap<NormalizedLorebook[], ReturnType<typeof createMapping>>();
+    const emptyBooks: NormalizedLorebook[] = [];
     const mapVariables = (input: Record<string, unknown>, name: (key: string) => string) => {
         const initialized = input.initialized_lorebooks;
         if (!initialized) return input;
         return { ...input, initialized_lorebooks: Array.isArray(initialized) ? initialized.map(key => typeof key === 'string' ? name(key) : key)
             : Object.fromEntries(Object.entries(bag(initialized)).map(([key, value]) => [name(key), value])) };
     };
-    const mapping = (context: NormalizedLorebook[] = []) => {
+    function createMapping(context: NormalizedLorebook[]) {
         const name = (key: string) => bookName(key, context);
         const entries = new Map<string, NormalizedLorebook['entries'][number]>(context.flatMap(book => book.entries.map(entry => [`${book.name}::${entry.uid}`, { ...entry, world: book.name }] as const)));
         const timed = (values: Record<string, LorebookTimedState>) => Object.fromEntries(Object.entries(values ?? {}).map(([key, value]) => {
@@ -134,11 +136,30 @@ export function restoreStoryResources(source: ArchivedChat, sourceCard: Normaliz
             return [newKey, { ...value, effects: Object.fromEntries(Object.entries(value.effects ?? {}).map(([type, effect]) => [type, { ...effect, hash: effect.hash === oldHash ? newHash : effect.hash }])) }];
         }));
         const activations = (values: ArchivedChat['templateActivations']) => values?.map(value => ({ ...value, world: name(value.world) }));
-        const vars = (value: Record<string, unknown>) => mapVariables(value, name);
-        const messageVars = (values: Continuation['variables']['message']) => Object.fromEntries(Object.entries(remap(values, ids)).map(([key, value]) => [key, vars(value)]));
+        const buckets = new WeakMap<Record<string, unknown>, Record<string, unknown>>();
+        const vars = (value: Record<string, unknown>) => {
+            let mapped = buckets.get(value);
+            if (!mapped) { mapped = mapVariables(value, name); buckets.set(value, mapped); }
+            return mapped;
+        };
+        const pages = new WeakMap<Continuation['variables']['message'], Continuation['variables']['message']>();
+        const messageVars = (values: Continuation['variables']['message']) => {
+            if (!values || typeof values !== 'object') return {};
+            let mapped = pages.get(values);
+            if (!mapped) {
+                mapped = Object.fromEntries(Object.entries(remap(values, ids)).map(([key, value]) => [key, vars(value)]));
+                pages.set(values, mapped);
+            }
+            return mapped;
+        };
         const metadata = (value?: Record<string, unknown>) => value && { ...remapRouteMessageData(value, ids, swipes, false),
             ...(value.tipsy_host_hidden_messages ? { tipsy_host_hidden_messages: remap(bag(value.tipsy_host_hidden_messages), swipes) } : {}) };
         return { name, timed, activations, vars, messageVars, metadata };
+    }
+    const mapping = (context = emptyBooks) => {
+        let cached = mappings.get(context);
+        if (!cached) { cached = createMapping(context); mappings.set(context, cached); }
+        return cached;
     };
     const transformContinuation = (value: Continuation): Continuation => {
         const context = value.worldbooks ?? [];
@@ -174,12 +195,17 @@ export function restoreStoryResources(source: ArchivedChat, sourceCard: Normaliz
         if (value.swipeHostMetadata) next.swipeHostMetadata = Object.fromEntries(Object.entries(bag(value.swipeHostMetadata)).map(([i, metadata]) => [i, m.metadata(metadata)]));
         return next;
     };
+    const remappedPoints = new WeakMap<BranchState, BranchState>();
     const points = (value?: Record<string, BranchState>) => value && Object.fromEntries(Object.entries(remap(value, swipes)).map(([key, point]) => {
+        const cached = remappedPoints.get(point);
+        if (cached) return [key, cached];
         const m = mapping(point.continuation.worldbooks);
-        return [key, { ...point, continuation: transformContinuation(point.continuation),
+        const mapped = { ...point, continuation: transformContinuation(point.continuation),
             messageVariablePages: point.messageVariablePages?.map(m.messageVars), timedStates: m.timed(point.timedStates),
             templateActivations: m.activations(point.templateActivations) ?? [], worldbookName: point.worldbookName ? m.name(point.worldbookName) : null,
-            reply: point.reply && { ...point.reply, extra: mapExtra(point.reply.extra, m) } }];
+            reply: point.reply && { ...point.reply, extra: mapExtra(point.reply.extra, m) } };
+        remappedPoints.set(point, mapped);
+        return [key, mapped];
     }));
     const chat: ArchivedChat = { ...source, id, characterId: card.id, activeLeafId: ids.get(source.activeLeafId!)!, deletedMessageIds: [],
         messages: source.messages.map((node): ChatMessageNode => ({ ...node, id: ids.get(node.id)!, messageId: ids.get(node.id),

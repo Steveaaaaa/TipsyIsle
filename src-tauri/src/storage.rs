@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
-use std::{collections::HashMap, path::Path, sync::{Arc, Mutex, OnceLock}};
+use std::{collections::HashMap, path::Path, sync::{Arc, Mutex, OnceLock}, time::Instant};
 use tauri::State;
 
 /// Every invoke crosses the Android WebView as a single Java string, so one message
@@ -37,7 +37,7 @@ fn staged_writes() -> &'static Mutex<HashMap<String, HashMap<String, String>>> {
 }
 
 #[tauri::command]
-pub async fn tipsy_kv_get(key: Option<String>, keys: Option<Vec<String>>, state: State<'_, KvState>) -> Result<tauri::ipc::Response, String> {
+pub async fn tipsy_kv_get(key: Option<String>, keys: Option<Vec<String>>, compress: Option<bool>, state: State<'_, KvState>) -> Result<tauri::ipc::Response, String> {
     let connection = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let connection = connection.lock().map_err(|e| e.to_string())?;
@@ -68,6 +68,23 @@ pub async fn tipsy_kv_get(key: Option<String>, keys: Option<Vec<String>>, state:
             out.push_str("},\"oversized\":[");
             out.push_str(&oversized);
             out.push_str("]}");
+            drop(length_statement);
+            drop(value_statement);
+            drop(connection);
+            #[cfg(target_os = "android")]
+            if compress == Some(true) && out.len() >= 32768 {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                use flate2::{write::GzEncoder, Compression};
+                use std::io::Write;
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
+                let bytes = encoder.finish().map_err(|e| e.to_string())?;
+                if bytes.len() * 2 < out.len() {
+                    return Ok(tauri::ipc::Response::new(format!("{{\"gzip\":\"{}\"}}", STANDARD.encode(bytes))));
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = compress;
             return Ok(tauri::ipc::Response::new(out));
         }
         let key = key.ok_or("缺少读取键")?;
@@ -96,6 +113,14 @@ pub async fn tipsy_kv_get_chunk(key: String, offset: Option<i64>, state: State<'
     }).await.map_err(|e| e.to_string())?
 }
 
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KvWriteTiming {
+    native_ms: f64,
+    sqlite_ms: f64,
+    value_bytes: usize,
+}
+
 /// A `transaction` id stages rows across several bounded messages and commits them
 /// together, so a large snapshot stays atomic without producing one huge message.
 #[tauri::command]
@@ -104,20 +129,33 @@ pub async fn tipsy_kv_set_many(
     transaction: Option<String>,
     commit: Option<bool>,
     discard: Option<bool>,
+    measure: Option<bool>,
     state: State<'_, KvState>,
-) -> Result<(), String> {
+) -> Result<Option<KvWriteTiming>, String> {
     let connection = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let started = measure.unwrap_or(false).then(Instant::now);
+    let mut timing = started.map(|_| KvWriteTiming::default());
+    let mut timing = tauri::async_runtime::spawn_blocking(move || {
         let rows = values.into_iter()
             .map(|(key, value)| serde_json::to_string(&value).map(|value| (key, value)))
             .collect::<Result<HashMap<_, _>, _>>().map_err(|e| e.to_string())?;
-        let Some(id) = transaction else { return write_rows(&connection, rows); };
-        let mut staged = staged_writes().lock().map_err(|e| e.to_string())?;
-        if discard == Some(true) { staged.remove(&id); return Ok(()); }
-        staged.entry(id.clone()).or_default().extend(rows);
-        if commit != Some(true) { return Ok(()); }
-        let rows = staged.remove(&id).unwrap_or_default();
-        drop(staged);
-        write_rows(&connection, rows)
-    }).await.map_err(|e| e.to_string())?
+        if let Some(timing) = &mut timing { timing.value_bytes = rows.values().map(String::len).sum(); }
+        let rows = if let Some(id) = transaction {
+            let mut staged = staged_writes().lock().map_err(|e| e.to_string())?;
+            if discard == Some(true) { staged.remove(&id); return Ok(timing); }
+            staged.entry(id.clone()).or_default().extend(rows);
+            if commit != Some(true) { return Ok(timing); }
+            staged.remove(&id).unwrap_or_default()
+        } else { rows };
+        let sqlite_at = timing.as_ref().map(|_| Instant::now());
+        write_rows(&connection, rows)?;
+        if let (Some(timing), Some(sqlite_at)) = (&mut timing, sqlite_at) {
+            timing.sqlite_ms = sqlite_at.elapsed().as_secs_f64() * 1000.0;
+        }
+        Ok::<_, String>(timing)
+    }).await.map_err(|e| e.to_string())??;
+    if let (Some(timing), Some(started)) = (&mut timing, started) {
+        timing.native_ms = started.elapsed().as_secs_f64() * 1000.0;
+    }
+    Ok(timing)
 }

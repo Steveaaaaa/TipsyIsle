@@ -14,9 +14,15 @@ import { captureChatContinuation } from './sessions';
 import { restoreMessageSnapshot } from './branches';
 import { syncCharacterScriptsFromLibrary, syncPresetScriptsFromLibrary } from './scripts';
 
-export async function hydrateWorkspaceFromPlatform(preview = true): Promise<void> {
-    const chat = await platformStorage.loadSnapshot<(Partial<WorkspaceState> & { snapshotVersion?: number }) | null>('workspace_snapshot', null);
-    const assets = await platformStorage.loadSnapshot<Pick<WorkspaceState, 'characters' | 'lorebooks' | 'presets'> | null>('workspace_assets', null);
+export type WorkspaceSnapshots = {
+    workspace_snapshot: (Partial<WorkspaceState> & { snapshotVersion?: number }) | null;
+    workspace_assets: Pick<WorkspaceState, 'characters' | 'lorebooks' | 'presets'> | null;
+};
+
+export async function hydrateWorkspaceFromPlatform(preview = true, preloaded?: WorkspaceSnapshots): Promise<void> {
+    const loadedSnapshots = preloaded ?? await platformStorage.loadSnapshots<WorkspaceSnapshots>({ workspace_snapshot: null, workspace_assets: null });
+    const chat = loadedSnapshots.workspace_snapshot ?? null;
+    const assets = loadedSnapshots.workspace_assets ?? null;
     const loaded = chat || assets ? { ...chat, ...assets } : null;
     const saved = loaded ? removeRetiredBuiltinWorldbooks(loaded) : null;
     let compacted = false;

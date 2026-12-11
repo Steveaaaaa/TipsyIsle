@@ -1,4 +1,6 @@
-import { claimPromptTemplateTask, finishPromptTemplateTask } from '../../pipeline/pipeline-worker-client';
+import { original } from 'immer';
+import { claimPromptTemplateTask, finishPromptTemplateTask, type TemplateFinishTiming } from '../../pipeline/pipeline-worker-client';
+import type { SnapshotSaveTiming } from '../../core/platform-bridge';
 import { scopedVariableStore, readScopedVariables, insertOrAssignScopedVariables, deleteScopedVariableKey } from '../scoped-variable-store';
 import { normalizeMvuVariableMap } from '../../pipeline/mvu-data';
 import { readExtensionVariables } from '../../compatibility/extension-variables';
@@ -14,6 +16,7 @@ import { getActiveChatMessages } from './queries';
 import { captureMessageSnapshot } from './branches';
 import { validateHelperVariableWrite, saveHelperVariables } from './story-variables';
 import { isGenerationPreparing } from './generation';
+import { createCompatibilityDeltaTiming, observeCompatibilityPromptCommit } from '../../compatibility/runtime-client';
 
 /** Shared commit for template-requested writes; return-only Helper generations use the same scope semantics. */
 export function commitPromptVariableChanges(assembled: AssembledPromptResult, expected?: AssemblePromptInput): void {
@@ -38,7 +41,7 @@ export function commitPromptVariableChanges(assembled: AssembledPromptResult, ex
             })) throw new TemplateInputChangedError('模板执行期间角色、预设、消息或分支已改变，请重试生成');
         const activeBooks = getActiveLorebooks(state), availableBooks = getAvailableWorldbooks(state);
         const sameItems = (left: typeof activeBooks, right: typeof activeBooks) => left === right || left.length === right.length && left.every((book, index) => book === right[index]);
-        if (!same(activeBooks, expected.lorebooks) || expected.lorebookCatalog && !(sameItems(activeBooks, availableBooks) && sameItems(expected.lorebooks, expected.lorebookCatalog)) && !same(availableBooks, expected.lorebookCatalog) ||
+        if (!sameItems(activeBooks, expected.lorebooks) && !same(activeBooks, expected.lorebooks) || expected.lorebookCatalog && !(sameItems(activeBooks, availableBooks) && sameItems(expected.lorebooks, expected.lorebookCatalog)) && !sameItems(availableBooks, expected.lorebookCatalog) && !same(availableBooks, expected.lorebookCatalog) ||
             expected.characterWorldbooks && !same(getCharacterWorldbooks(getActiveCharacter(state), state), expected.characterWorldbooks) ||
             expected.worldbookGroups && !same(getWorldbookGroups(state), expected.worldbookGroups)) {
             throw new TemplateInputChangedError('模板执行期间世界书内容或绑定已改变，请重试生成');
@@ -60,12 +63,14 @@ export function commitPromptVariableChanges(assembled: AssembledPromptResult, ex
             }
         }
     }
+    const activeMessages = getActiveChatMessages(state);
+    const activeById = new Map(activeMessages.map(message => [message.id, message]));
     for (const [messageId, swipes] of Object.entries(assembled.messageSwipeVariableChanges ?? {})) {
-        const node = getActiveChatMessages(state).find(message => message.id === messageId);
+        const node = activeById.get(messageId);
         if (!node || Object.keys(swipes).some(swipe => !/^\d+$/.test(swipe) || Number(swipe) >= node.swipes.length)) throw new Error('模板变量对应的消息 swipe 已不存在');
     }
     for (const [messageId, variables] of Object.entries(assembled.messageVariableChanges ?? {})) {
-        const node = getActiveChatMessages(state).find(message => message.id === messageId);
+        const node = activeById.get(messageId);
         if (!node) throw new Error('模板变量对应的消息分支已经改变');
         validateHelperVariableWrite(variables, { type: 'message', message_id: node.floor });
     }
@@ -73,7 +78,7 @@ export function commitPromptVariableChanges(assembled: AssembledPromptResult, ex
     const activationsChanged = assembled.templateActivations !== undefined && !same(state.templateActivations, assembled.templateActivations);
     if (![assembled.variableChanges, assembled.globalVariableChanges, assembled.messageVariableChanges, assembled.messageSwipeVariableChanges, assembled.messageVariableInitializationChanges].some(changes => changes && Object.keys(changes).length) && !injectionsChanged && !activationsChanged && !changedContent) return;
     if (changedContent) {
-        workspaceStore.setState(draft => { draft.messages = draft.messages.map(node => {
+        workspaceStore.setState(draft => { draft.messages = original(draft)!.messages.map(node => {
             if (node.id !== contentTask.messageId) return node;
             const previous = node.swipes[node.activeSwipeIndex];
             const swipes = [...node.swipes];
@@ -92,44 +97,87 @@ export function commitPromptVariableChanges(assembled: AssembledPromptResult, ex
         }
     }
     for (const [messageId, variables] of Object.entries(assembled.messageVariableChanges ?? {})) {
-        const node = state.messages.find(message => message.id === messageId)!;
+        const node = activeById.get(messageId)!;
         saveHelperVariables(variables, { type: 'message', message_id: node.floor });
     }
     for (const [messageId, swipes] of Object.entries(assembled.messageSwipeVariableChanges ?? {})) {
         workspaceStore.setState(draft => {
-            const target = draft.messages.find(message => message.id === messageId);
-            if (target) target.extra = { ...target.extra, swipeVariables: { ...(target.extra?.swipeVariables as object ?? {}), ...structuredClone(normalizeMvuVariableMap(swipes).variables) } };
+            const messages = original(draft)!.messages;
+            const index = messages.findIndex(message => message.id === messageId);
+            if (index < 0) return;
+            const target = messages[index];
+            const swipeVariables = { ...(target.extra?.swipeVariables as object ?? {}), ...structuredClone(normalizeMvuVariableMap(swipes).variables) };
+            const next = messages.slice();
+            next[index] = { ...target, extra: { ...target.extra, swipeVariables } };
+            draft.messages = next;
         });
     }
-    if (assembled.messageVariableInitializationChanges) workspaceStore.setState(draft => {
-        for (const node of draft.messages) {
-            const swipes = assembled.messageVariableInitializationChanges?.[node.id];
-            if (swipes?.length) node.extra = { ...node.extra, tipsy_template_variables_initialized: {
+    const initialized = assembled.messageVariableInitializationChanges;
+    if (initialized && Object.keys(initialized).length) workspaceStore.setState(draft => {
+        draft.messages = original(draft)!.messages.map(node => {
+            const swipes = initialized[node.id];
+            if (!swipes?.length) return node;
+            return { ...node, extra: { ...node.extra, tipsy_template_variables_initialized: {
                 ...(node.extra?.tipsy_template_variables_initialized as object ?? {}), ...Object.fromEntries(swipes.map(swipe => [swipe, true])),
-            } };
-        }
+            } } };
+        });
     });
     if ((injectionsChanged || activationsChanged) && state.activeLeafId) captureMessageSnapshot(state.activeLeafId);
     persistWorkspace();
 }
 
-export async function commitPromptTask(result: AssembledPromptResult, input: AssemblePromptInput, signal?: AbortSignal): Promise<void> {
-    return enqueuePersistentOperation(() => commitPromptTaskNow(result, input, signal));
+/** Phase totals for one prompt commit. Reporting only; the transaction itself is unchanged. */
+export interface PromptCommitTiming {
+    requestId: string;
+    queueMs: number;
+    claimMs: number;
+    pendingSaveMs: number;
+    validatePublishMs: number;
+    snapshotSaveMs: number;
+    acknowledgeMs: number;
+    snapshot: SnapshotSaveTiming;
+    acknowledgement: TemplateFinishTiming;
 }
 
-async function commitPromptTaskNow(result: AssembledPromptResult, input: AssemblePromptInput, signal?: AbortSignal): Promise<void> {
+export function createPromptCommitTiming(requestId: string): PromptCommitTiming {
+    return { requestId, queueMs: 0, claimMs: 0, pendingSaveMs: 0, validatePublishMs: 0, snapshotSaveMs: 0, acknowledgeMs: 0,
+        snapshot: { prepareMs: 0, queueMs: 0, encodeMs: 0, writeMs: 0, records: 0 }, acknowledgement: createCompatibilityDeltaTiming() };
+}
+
+export async function commitPromptTask(result: AssembledPromptResult, input: AssemblePromptInput, signal?: AbortSignal, timing?: PromptCommitTiming): Promise<void> {
+    const queuedAt = timing ? performance.now() : 0;
+    return enqueuePersistentOperation(() => {
+        if (timing) timing.queueMs += performance.now() - queuedAt;
+        return commitPromptTaskNow(result, input, signal, timing);
+    });
+}
+
+async function commitPromptTaskNow(result: AssembledPromptResult, input: AssemblePromptInput, signal?: AbortSignal, timing?: PromptCommitTiming): Promise<void> {
     let saved = false;
+    const stopObserving = timing ? observeCompatibilityPromptCommit(timing.requestId) : undefined;
     try {
         signal?.throwIfAborted();
+        const claimAt = timing ? performance.now() : 0;
         await claimPromptTemplateTask(result);
+        if (timing) timing.claimMs += performance.now() - claimAt;
         signal?.throwIfAborted();
-        await commitWorkspaceMutation(() => { signal?.throwIfAborted(); commitPromptVariableChanges(result, input); });
+        const transaction = timing ? { pendingWaitMs: 0, publishMs: 0, saveMs: 0, snapshot: timing.snapshot } : undefined;
+        await commitWorkspaceMutation(() => { signal?.throwIfAborted(); commitPromptVariableChanges(result, input); }, undefined, false, transaction);
+        if (timing && transaction) {
+            timing.validatePublishMs += transaction.publishMs;
+            timing.pendingSaveMs += transaction.pendingWaitMs;
+            timing.snapshotSaveMs += transaction.saveMs;
+        }
         saved = true;
-        await finishPromptTemplateTask(result, true);
+        const acknowledgeAt = timing ? performance.now() : 0;
+        await finishPromptTemplateTask(result, true, timing?.acknowledgement);
+        if (timing) timing.acknowledgeMs += performance.now() - acknowledgeAt;
     } catch (error) {
         // Once storage accepted the values, a lost acknowledgement must not roll
         // the author runtime back to before those values. finish is idempotent.
         await finishPromptTemplateTask(result, saved).catch(() => {});
         throw error;
+    } finally {
+        stopObserving?.();
     }
 }

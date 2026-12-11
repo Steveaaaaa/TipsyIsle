@@ -2,7 +2,7 @@ import { updateChatArchive, type ArchivedChat } from '../chat-archives';
 import { batchReactiveUpdates } from '../reactive-store';
 import _ from 'lodash';
 import { original } from 'immer';
-import { getSchemaValues, schemaRegistryStore } from '../../registry/schema-registry';
+import { getSchemaValues } from '../../registry/schema-registry';
 import { scopedVariableStore, getScopedVariables, readScopedVariables, replaceScopedVariables } from '../scoped-variable-store';
 import { activePath, removeStoryBranch, swipeId, routeKey, storyRoutes, withSwipe } from '../chat-tree';
 import { branchMessageVariable, branchMessageVariables, captureVariablePages, createBranchVariableRemapper, type BranchState } from '../branch-state';
@@ -126,12 +126,7 @@ export function applyBranchState(checkpoint: BranchState, keepLibraryBooks = fal
     const c = checkpoint.continuation;
     const currentMessageVariables = scopedVariableStore.getState().message;
     const current = workspaceStore.getState();
-    const currentSettings = structuredClone(getSchemaValues());
-    const currentPresetId = current.activePresetId;
-    const currentPreset = current.inUsePreset ? structuredClone(current.inUsePreset) : undefined;
-    const currentLorebooks = [...current.activeLorebookIds];
-    const currentChatWorldbook = current.chatWorldbookBindings[current.activeChatId] ?? null;
-    const currentBinding = current.storyCharacterBinding ? structuredClone(current.storyCharacterBinding) : undefined;
+    const storyCharacter = syncCharacterScriptsFromLibrary(c.character, current.characters, c.portable);
     batchReactiveUpdates(() => {
     scopedVariableStore.setState(draft => {
         if (!c.portable) draft.global = c.variables.global;
@@ -139,19 +134,18 @@ export function applyBranchState(checkpoint: BranchState, keepLibraryBooks = fal
         for (const [id, value] of Object.entries(branchMessageVariables(checkpoint))) if (currentMessageVariables[id] !== value) draft.message[id] = value;
         restoreChatExtensions(draft.extension, c, current.activeChatId, current.branchExtensionKeys);
     });
-    // A route checkpoint restores story state, but it must not undo a user's
-    // current runtime choices made after that checkpoint was created.
-    schemaRegistryStore.setState(draft => { Object.assign(draft.values, currentSettings); });
+    // Runtime choices stay in the current store. Copying their values here
+    // invalidates asset and message projections even when the choice is unchanged.
     workspaceStore.setState({ timedStates: structuredClone(checkpoint.timedStates),
         chatMetadata: c.chatMetadata,
         nativePluginRoute: c.nativePluginRoute,
         templateInjections: structuredClone(checkpoint.templateInjections), templateActivations: structuredClone(checkpoint.templateActivations),
-        activePresetId: currentPresetId, inUsePreset: currentPreset, activeLorebookIds: c.portable ? c.activeLorebookIds : currentLorebooks,
-        storyCharacter: syncCharacterScriptsFromLibrary(c.character ? structuredClone(c.character) : undefined, current.characters, c.portable),
+        activeLorebookIds: c.portable ? c.activeLorebookIds : current.activeLorebookIds,
+        storyCharacter,
         storyWorldbooks: keepLibraryBooks && !c.portable ? routeWorldbooks(c.worldbooks, current) : c.worldbooks,
-        storyCharacterBinding: c.portable ? c.characterBinding : currentBinding ?? c.characterBinding, storyPersona: c.persona,
+        storyCharacterBinding: c.portable ? c.characterBinding : current.storyCharacterBinding ?? c.characterBinding, storyPersona: c.persona,
         activePersonaId: c.activePersonaId, userName: c.userName, branchExtensionKeys: c.extensionKeys ?? [], lastAssembledPrompt: null });
-    workspaceStore.setState(draft => { draft.chatWorldbookBindings[draft.activeChatId] = c.portable ? checkpoint.worldbookName ?? null : currentChatWorldbook; });
+    workspaceStore.setState(draft => { draft.chatWorldbookBindings[draft.activeChatId] = c.portable ? checkpoint.worldbookName ?? null : current.chatWorldbookBindings[current.activeChatId] ?? null; });
     });
 }
 

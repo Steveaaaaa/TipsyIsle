@@ -105,7 +105,7 @@ export function requestOpenAiResponsesCompletion(request: StreamCompletionReques
             ...request.includeHeaders,
         },
         body: JSON.stringify(body),
-    }, false, true, request.prepareAndroidDraft);
+    }, false, true, request.prepareAndroidDraft, request.onModelDispatch);
 }
 
 function extractMessageText(item: any): string {

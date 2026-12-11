@@ -6,6 +6,7 @@ import { removeStarterContinuation } from '../../core/retired-starter-content';
 import { restoreStoryResources } from '../../core/story-save';
 import type { StoryImport } from '../../core/story-save-format';
 import { platformStorage } from '../../core/platform-bridge';
+import { recordDiagnostic } from '../../core/diagnostics';
 import { getSchemaValues, schemaRegistryStore, setSchemaValues } from '../../registry/schema-registry';
 import { presetSchemaValues } from '../../core/generation-settings';
 import { scopedVariableStore, replaceExtensionVariables, replaceScopedVariables } from '../scoped-variable-store';
@@ -228,18 +229,21 @@ export async function restoreArchivedChat(id: string, selectedRoute?: string): P
 }
 
 export async function openArchivedChat(id: string, selectedRoute?: string, keepChoices = false, check?: () => void): Promise<void> {
+    const openedAt = performance.now();
     let chat = await loadChatArchive(id);
     if (!chat) throw new Error('找不到已保存的会话');
+    const readAt = performance.now();
     if (selectedRoute) {
         const tip = keepChoices ? routeGraph(chat.messages).vertices.get(selectedRoute) : undefined;
         const route = tip ? { path: vertexPath(tip), nodeId: tip.node.id } : storyRoutes(chat.messages).find(item => item.key === selectedRoute);
         if (!route) throw new Error('这条路线已经发生变化，请重新打开路线列表');
         const savedLeaf = keepChoices && !!chat.continuation && chat.activeLeafId === route.nodeId
             && chat.messages.find(node => node.id === route.nodeId)?.activeSwipeIndex === route.path.at(-1)?.activeSwipeIndex;
-        chat = structuredClone(chat);
         const selected = new Map(route.path.map(node => [node.id, node.activeSwipeIndex]));
-        chat.messages = chat.messages.map(node => selected.has(node.id) ? withSwipe(node, selected.get(node.id)!) : node);
-        chat.activeLeafId = route.nodeId;
+        // Selecting a route changes the archive envelope and the chosen swipes.
+        // Other nodes and their durable checkpoints can retain their record identity.
+        chat = { ...chat, activeLeafId: route.nodeId,
+            messages: chat.messages.map(node => selected.has(node.id) ? withSwipe(node, selected.get(node.id)!) : node) };
         const leaf = chat.messages.find(node => node.id === route.nodeId)!;
         const point = leaf.branchStates?.[swipeId(leaf)];
         if (point && !savedLeaf) {
@@ -252,9 +256,15 @@ export async function openArchivedChat(id: string, selectedRoute?: string, keepC
             chat.continuation = { ...chat.continuation, nativePluginRoute: routePluginBucketsAt(route.path) };
         }
     }
+    const routeAt = performance.now();
     await archiveActiveChat();
     check?.();
-    await applyArchivedChat(chat, keepChoices, check);
+    const archivedAt = performance.now();
+    const timing = { buildMs: 0, saveMs: 0, publishMs: 0 };
+    await applyArchivedChat(chat, keepChoices, check, undefined, timing);
+    const ms = Math.round;
+    recordDiagnostic('兼容', '存档打开分解', '成功', { elapsedMs: ms(performance.now() - openedAt),
+        detail: `读取存档 ${ms(readAt - openedAt)} ms；选择路线 ${ms(routeAt - readAt)} ms；封存原会话 ${ms(archivedAt - routeAt)} ms；构建恢复状态 ${ms(timing.buildMs)} ms；确认保存 ${ms(timing.saveMs)} ms；发布恢复状态 ${ms(timing.publishMs)} ms；存档 ${chat.messages.length} 条消息` });
 }
 
 export const SYNC_EXTENSIONS = ['tipsy_regex', 'tipsy_worldinfo', 'tavern_helper', 'EjsTemplate', 'quickReplyV2'];
@@ -309,9 +319,11 @@ export function captureChatContinuation(state = workspaceStore.getState(), varia
         character: getActiveCharacter(state), persona: getActivePersona(state) };
 }
 
+interface ArchiveRestoreTiming { buildMs: number; saveMs: number; publishMs: number }
+
 export async function applyArchivedChat(chat: ArchivedChat, keepChoices = false, check?: () => void, imported?: {
     assets: Pick<WorkspaceState, 'characters' | 'lorebooks' | 'presets'>; index: Awaited<ReturnType<typeof listChatArchives>>; beforeOpen?: () => void;
-}): Promise<void> {
+}, timing?: ArchiveRestoreTiming): Promise<void> {
     await enqueuePersistentOperation(async () => {
         await persistWorkspaceNow();
         check?.();
@@ -320,6 +332,7 @@ export async function applyArchivedChat(chat: ArchivedChat, keepChoices = false,
         let candidate!: { workspace: WorkspaceState; variables: typeof oldVariables; settings: typeof oldSettings; snapshots: Record<string, unknown> };
         let replays: Array<() => number> = [];
         try {
+            const buildAt = timing ? performance.now() : 0;
             withoutStoreNotifications(() => {
                 try {
                     let archives: Record<string, unknown> = {};
@@ -337,13 +350,18 @@ export async function applyArchivedChat(chat: ArchivedChat, keepChoices = false,
                     candidate = { workspace: workspaceStore.getState(), variables: scopedVariableStore.getState(), settings: schemaRegistryStore.getState(), snapshots: { ...registeredSnapshots(), ...archives } };
                 } finally { workspaceStore.setState(oldWorkspace); scopedVariableStore.setState(oldVariables); schemaRegistryStore.setState(oldSettings); }
             });
+            if (timing) timing.buildMs = performance.now() - buildAt;
             const unlock = [workspaceStore.holdWrites(), scopedVariableStore.holdWrites(), schemaRegistryStore.holdWrites()];
             try {
+                const saveAt = timing ? performance.now() : 0;
                 await platformStorage.saveSnapshots(candidate.snapshots);
                 acknowledgeSnapshots(candidate.snapshots);
+                if (timing) timing.saveMs = performance.now() - saveAt;
                 imported?.beforeOpen?.();
                 replays = unlock.map(unlock => unlock());
+                const publishAt = timing ? performance.now() : 0;
                 batchReactiveUpdates(() => { workspaceStore.setState(candidate.workspace); scopedVariableStore.setState(candidate.variables); schemaRegistryStore.setState(candidate.settings); });
+                if (timing) timing.publishMs = performance.now() - publishAt;
             } finally { if (!replays.length) replays = unlock.map(unlock => unlock()); }
             if (chat.kind !== 'free') { void tavernEventBus.emit('chat_changed', chat.id); schedulePreview(); }
         } finally {
@@ -372,10 +390,8 @@ function applyRememberedCharacterPreset(draft: WorkspaceState, characterId: stri
 
 export function applyArchivedChatState(chat: ArchivedChat, keepChoices = false): void {
     if (chat.kind === 'free') {
-        workspaceStore.setState(draft => {
-            Object.assign(draft, emptyStory(), { sessionKind: 'free', freeChat: chat.freeChat, activeChatId: chat.id,
-                messages: chat.messages, activeLeafId: chat.activeLeafId, streamingReasoning: '' });
-        });
+        workspaceStore.setState({ ...emptyStory(), sessionKind: 'free', freeChat: chat.freeChat, activeChatId: chat.id,
+            messages: chat.messages, activeLeafId: chat.activeLeafId, streamingReasoning: '' });
         return;
     }
     if (chat.continuation) chat = { ...chat, continuation: removeStarterContinuation(chat.continuation) };
@@ -390,50 +406,49 @@ export function applyArchivedChatState(chat: ArchivedChat, keepChoices = false):
                 }
             });
         }
-        scopedVariableStore.setState(draft => {
-            if (!continuation.portable) draft.global = structuredClone(continuation.variables.global);
-            Object.assign(draft.chat, structuredClone(continuation.variables.chat));
-            Object.assign(draft.message, structuredClone(continuation.variables.message));
-            Object.assign(draft.character, structuredClone(continuation.variables.character ?? {}));
-            Object.assign(draft.preset, structuredClone(continuation.variables.preset ?? {}));
-            restoreChatExtensions(draft.extension, continuation, chat.id, workspaceStore.getState().branchExtensionKeys);
+        const current = scopedVariableStore.getState();
+        const extension = { ...current.extension };
+        restoreChatExtensions(extension, continuation, chat.id, workspaceStore.getState().branchExtensionKeys);
+        scopedVariableStore.setState({
+            ...(continuation.portable ? {} : { global: structuredClone(continuation.variables.global) }),
+            chat: { ...current.chat, ...structuredClone(continuation.variables.chat) },
+            message: { ...current.message, ...structuredClone(continuation.variables.message) },
+            character: { ...current.character, ...structuredClone(continuation.variables.character ?? {}) },
+            preset: { ...current.preset, ...structuredClone(continuation.variables.preset ?? {}) },
+            extension,
         });
     }
-    let restoredPreset: NormalizedPreset | undefined;
-    workspaceStore.setState(draft => {
-        draft.sessionKind = 'character'; draft.freeChat = undefined; draft.storyChatTitle = chat.title;
-        applyCharacterPersona(draft, chat.characterId);
-        if (chat.continuation) {
-            const { activePresetId, inUsePreset, activeLorebookIds, userName, activePersonaId } = chat.continuation;
-            Object.assign(draft, structuredClone(keepChoices
-                ? { userName, activePersonaId, ...(chat.continuation.portable ? { activeLorebookIds } : {}) }
-                : { activePresetId, inUsePreset, ...(chat.continuation.portable ? { activeLorebookIds } : {}), userName, activePersonaId }));
-        }
-        if (!chat.continuation?.portable && Object.hasOwn(draft.characterPresetBindings, chat.characterId)) {
-            restoredPreset = applyRememberedCharacterPreset(draft, chat.characterId);
-        }
-        draft.lastAssembledPrompt = null;
-        draft.branchExtensionKeys = chat.continuation?.extensionKeys ?? [];
-        draft.chatMetadata = chat.continuation?.chatMetadata;
-        draft.nativePluginRoute = chat.continuation?.nativePluginRoute;
-        draft.storyWorldbooks = cloneStateValue(keepChoices && !chat.continuation?.portable ? routeWorldbooks(chat.continuation?.worldbooks, draft) : chat.continuation?.worldbooks);
-        draft.storyCharacterBinding = !chat.continuation?.portable && Object.hasOwn(draft.characterWorldbookBindings, chat.characterId)
-            ? undefined
-            : structuredClone(chat.continuation?.characterBinding);
-        draft.storyCharacter = syncCharacterScriptsFromLibrary(structuredClone(chat.continuation?.character), draft.characters, chat.continuation?.portable);
-        draft.inUsePreset = syncPresetScriptsFromLibrary(draft.inUsePreset, draft.presets, chat.continuation?.portable);
-        draft.storyPersona = structuredClone(chat.continuation?.persona);
-        draft.branchEpoch = (draft.branchEpoch ?? 0) + 1;
-        draft.storyImportFingerprint = chat.importedFrom;
-        draft.portableStory = chat.continuation?.portable;
-        draft.deletedMessageIds = chat.deletedMessageIds ?? [];
-        draft.activeChatId = chat.id; draft.activeCharacterId = chat.characterId;
-        draft.messages = normalizeMessageVariableSnapshots(chat.messages); draft.activeLeafId = chat.activeLeafId;
-        draft.timedStates = chat.timedStates;
-        draft.templateInjections = chat.templateInjections ?? [];
-        draft.templateActivations = chat.templateActivations ?? [];
-        if (chat.continuation && (!keepChoices || chat.continuation.portable) || !Object.hasOwn(draft.chatWorldbookBindings, chat.id)) draft.chatWorldbookBindings[chat.id] = chat.worldbookName ?? null;
+    // A restore replaces complete fields. Assemble the candidate directly so draft
+    // finalization does not walk the full message tree and its branch checkpoints.
+    const next = { ...workspaceStore.getState() };
+    const continuation = chat.continuation;
+    applyCharacterPersona(next, chat.characterId);
+    if (continuation) {
+        const { activePresetId, inUsePreset, activeLorebookIds, userName, activePersonaId } = continuation;
+        Object.assign(next, structuredClone(keepChoices
+            ? { userName, activePersonaId, ...(continuation.portable ? { activeLorebookIds } : {}) }
+            : { activePresetId, inUsePreset, ...(continuation.portable ? { activeLorebookIds } : {}), userName, activePersonaId }));
+    }
+    const restoredPreset = !continuation?.portable && Object.hasOwn(next.characterPresetBindings, chat.characterId)
+        ? applyRememberedCharacterPreset(next, chat.characterId) : undefined;
+    Object.assign(next, {
+        sessionKind: 'character', freeChat: undefined, storyChatTitle: chat.title, lastAssembledPrompt: null,
+        branchExtensionKeys: continuation?.extensionKeys ?? [], chatMetadata: continuation?.chatMetadata,
+        nativePluginRoute: continuation?.nativePluginRoute,
+        storyWorldbooks: cloneStateValue(keepChoices && !continuation?.portable ? routeWorldbooks(continuation?.worldbooks, next) : continuation?.worldbooks),
+        storyCharacterBinding: !continuation?.portable && Object.hasOwn(next.characterWorldbookBindings, chat.characterId)
+            ? undefined : structuredClone(continuation?.characterBinding),
+        storyCharacter: syncCharacterScriptsFromLibrary(structuredClone(continuation?.character), next.characters, continuation?.portable),
+        inUsePreset: syncPresetScriptsFromLibrary(next.inUsePreset, next.presets, continuation?.portable),
+        storyPersona: structuredClone(continuation?.persona), branchEpoch: (next.branchEpoch ?? 0) + 1,
+        storyImportFingerprint: chat.importedFrom, portableStory: continuation?.portable, deletedMessageIds: chat.deletedMessageIds ?? [],
+        activeChatId: chat.id, activeCharacterId: chat.characterId, messages: normalizeMessageVariableSnapshots(chat.messages), activeLeafId: chat.activeLeafId,
+        timedStates: chat.timedStates, templateInjections: chat.templateInjections ?? [], templateActivations: chat.templateActivations ?? [],
     });
+    if (continuation && (!keepChoices || continuation.portable) || !Object.hasOwn(next.chatWorldbookBindings, chat.id)) {
+        next.chatWorldbookBindings = { ...next.chatWorldbookBindings, [chat.id]: chat.worldbookName ?? null };
+    }
+    workspaceStore.setState(next);
     if (restoredPreset) setSchemaValues(presetSchemaValues(restoredPreset), false);
     if (!chat.continuation) {
         ensureInitialVariables();

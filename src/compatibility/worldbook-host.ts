@@ -2,7 +2,7 @@ import { removeLibraryWorldbook, workspaceStore, persistWorkspaceNow, worldbooks
     writeHelperWorldbook, replaceHelperGlobalWorldbookBindings, bindHelperCharacterWorldbooks, bindHelperChatWorldbook,
     updateWorldbookTimedEffects, getActiveChatMessages } from '../store/workspace-store';
 import { normalizeLorebook } from '../pipeline/normalizer';
-import { fromHelperWorldbookEntries, toHelperWorldbook, toNativeWorldbookEntry } from './worldbook-codec';
+import { fromHelperWorldbookEntries, toHelperWorldbook, toHelperWorldbookEntry, toNativeWorldbookEntry } from './worldbook-codec';
 import type { NormalizedLorebook } from '../types';
 import { fromLegacyWorldbookEntries, toLegacyWorldbook, filterLegacyEntries } from './legacy-worldbook-codec';
 import _ from 'lodash';
@@ -66,11 +66,17 @@ function names(values: unknown): string[] {
 let requests: Promise<unknown> = Promise.resolve();
 // Immutable workspace book identities provide cheap revisions for Helper RPCs.
 const helperBooks = new WeakMap<NormalizedLorebook, { entries: ReturnType<typeof toHelperWorldbook>; version: string }>();
+const helperEntries = new WeakMap<NormalizedLorebook['entries'][number], ReturnType<typeof toHelperWorldbookEntry>>();
 let helperBookRevision = 0;
 function helperBook(book: NormalizedLorebook) {
     let value = helperBooks.get(book);
     if (!value) {
-        value = { entries: toHelperWorldbook(book), version: String(++helperBookRevision) };
+        const entries = toHelperWorldbook(book, entry => {
+            let row = helperEntries.get(entry);
+            if (!row) { row = toHelperWorldbookEntry(entry); helperEntries.set(entry, row); }
+            return row;
+        });
+        value = { entries, version: String(++helperBookRevision) };
         helperBooks.set(book, value);
     }
     return value;

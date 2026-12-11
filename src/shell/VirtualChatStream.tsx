@@ -3,7 +3,7 @@ import { openMessageEditor } from './MessageEditDialog';
 import { openStoryRoutes } from './StoryRoutes';
 import { routesAt } from '../store/chat-tree';
 import { workspaceStore, setStatusBanner } from '../store/workspace-store';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { extractHtmlSandboxBlocks } from '../pipeline/macro-regex-engine';
 import { blockContentKey } from '../compatibility/block-reconcile';
 import { renderMessageMarkdown, renderMixedMessage } from '../pipeline/message-markdown';
@@ -56,6 +56,138 @@ function MessageProse({ source }: { source: string }) {
     return <div className="ttm-msg-prose message-markdown" dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
+// Reasoning text grows per token, so subscribing here keeps it off the stream's props
+// and out of every historical row's memo comparison.
+function ThinkingActivity() {
+    const thinking = workspaceStore.useStore(state => !!state.streamingReasoning);
+    return <GenerationActivity phase={thinking ? 'thinking' : 'waiting'} />;
+}
+
+type MessageRowProps = Pick<VirtualChatStreamProps, 'onSwipeMessage' | 'onTriggerSlash' | 'onRequestGenerate'
+    | 'onGetChatMessages' | 'onSetChatMessage' | 'onGetWorldbook' | 'onReplaceWorldbook'> & {
+    node: ChatMessageNode;
+    formatted: string;
+    streaming: ReturnType<typeof getMessageStreamPreview>;
+    componentTargets: ReturnType<typeof getMessageComponentTargets>;
+    routeCount: number;
+    freeChat?: boolean;
+    isSoleMessage: boolean;
+    userName: string;
+    characterName: string;
+    characterAvatar?: string;
+    userAvatar?: string;
+    branchEpoch?: number;
+    characterId: string;
+    chatId: string;
+    presetId: string;
+    measureRow: (nodeId: string, element: HTMLElement | null) => void;
+    onOpenActions: (node: ChatMessageNode) => void;
+    onReadingActivity: (activity?: 'scroll' | 'tap') => void;
+};
+
+const MessageRow = memo(function MessageRow({
+    node, formatted, streaming, componentTargets, routeCount, freeChat, isSoleMessage, userName, characterName, characterAvatar, userAvatar,
+    branchEpoch, characterId, chatId, presetId, measureRow, onOpenActions, onReadingActivity,
+    onSwipeMessage, onTriggerSlash, onRequestGenerate, onGetChatMessages, onSetChatMessage, onGetWorldbook, onReplaceWorldbook,
+}: MessageRowProps) {
+    // A fresh ref callback on every render detaches and reattaches the row, which defeats the memo.
+    const rowRef = useCallback((element: HTMLElement | null) => measureRow(node.id, element), [node.id, measureRow]);
+    // Touch events stay on the element where they started, so this never has to be shared between rows.
+    const touchState = useRef<{ startX: number; startY: number } | null>(null);
+    const speakerName = node.role === 'user' ? userName : node.role === 'assistant' ? storySpeakerName(node.speakerName, characterName) : node.speakerName;
+    const blocks = freeChat || streaming ? [] : extractHtmlSandboxBlocks(formatted);
+
+    const handleTouchStart = (event: React.TouchEvent) => {
+        if ((event.target as HTMLElement).closest('input, textarea, select, a, button, [contenteditable]')) return;
+        const touch = event.touches[0];
+        if (!touch) return;
+        touchState.current = { startX: touch.clientX, startY: touch.clientY };
+    };
+    const handleTouchEnd = (event: React.TouchEvent) => {
+        const started = touchState.current;
+        if (!started) return;
+        touchState.current = null;
+        if (window.getSelection()?.toString()) return;
+        const touch = event.changedTouches[0];
+        if (!touch) return;
+        const dx = touch.clientX - started.startX;
+        const dy = touch.clientY - started.startY;
+        if (!freeChat && node.floor > 0 && Math.abs(dx) > 56 && Math.abs(dy) < 40) {
+            openStoryRoutes(node.id, event.currentTarget as HTMLElement);
+        }
+    };
+
+    return (
+        <article
+            ref={rowRef}
+            className={`ttm-msg-card is-${node.role}`}
+            data-floor={node.floor}
+            data-message-id={node.id}
+            data-reading-swipe={readingSwipeId(node)}
+            tabIndex={-1}
+            onContextMenu={(event) => {
+                if (matchMedia('(any-pointer: coarse)').matches || window.getSelection()?.toString()
+                    || (event.target as HTMLElement).closest('input, textarea, select, a, button, [contenteditable]')) return;
+                event.preventDefault(); onOpenActions(node);
+            }}
+            onTouchStart={handleTouchStart}
+            onTouchEnd={handleTouchEnd}
+            onTouchCancel={() => { touchState.current = null; }}
+        >
+            <header className="ttm-msg-header">
+                <div className="ttm-msg-identity"><CharacterAvatar className="ttm-message-avatar" name={speakerName} avatar={node.role === 'assistant' ? characterAvatar : node.role === 'user' ? userAvatar : undefined} fallback={node.role === 'user' ? 'user' : 'initial'} /><strong className="ttm-speaker-name">{speakerName}</strong><small className="ttm-floor-badge">#{node.floor}</small></div>
+                <div className="ttm-msg-toolbar">
+                {!freeChat && node.floor > 0 && <button type="button" className="ttm-route-entry" onClick={event => openStoryRoutes(node.id, event.currentTarget)} aria-label={`查看第 ${node.floor} 楼的故事路线`}><Icon name="branch" width={15} height={15} />路线 · {routeCount}</button>}
+                {!freeChat && node.floor === 0 && isSoleMessage && node.swipes.length > 1 && <div className="ttm-msg-toolbar" role="group" aria-label="切换开场">
+                    <button type="button" className="ttm-icon-btn" aria-label="上一个开场" disabled={node.activeSwipeIndex === 0} onClick={() => void onSwipeMessage(node.id, 'prev').catch(error => setStatusBanner(error.message))}><Icon name="chevron" width={16} height={16} style={{ transform: 'rotate(180deg)' }} /></button>
+                    <small>开场 {node.activeSwipeIndex + 1} / {node.swipes.length}</small>
+                    <button type="button" className="ttm-icon-btn" aria-label="下一个开场" disabled={node.activeSwipeIndex === node.swipes.length - 1} onClick={() => void onSwipeMessage(node.id, 'next').catch(error => setStatusBanner(error.message))}><Icon name="chevron" width={16} height={16} /></button>
+                </div>}
+                <button type="button" className="ttm-icon-btn" aria-label={`${speakerName} 第 ${node.floor} 层消息操作`} title="消息操作" aria-haspopup="dialog" onClick={() => onOpenActions(node)}><Icon name="more" /></button>
+                </div>
+            </header>
+                <div className="ttm-msg-body ttm-msg-bubble">
+                    {freeChat ? <>
+                        {node.reasoning && <details className="ttm-reasoning-drawer"><summary>思考过程</summary><p>{node.reasoning}</p></details>}
+                        {node.extra?.tipsy_generation_incomplete && !formatted.trim() ? <ThinkingActivity /> : <MessageProse source={formatted} />}
+                    </> : streaming ? <StreamingMessage preview={streaming} renderComponents /> : (() => {
+                        const occurrences = new Map<string, number>();
+                        return blocks.map((block) => {
+                            const rawId = `${block.type}:${block.content}`;
+                            const occ = occurrences.get(rawId) ?? 0;
+                            occurrences.set(rawId, occ + 1);
+                            const blockKey = `${node.id}_${branchEpoch}_${blockContentKey(block.type, block.content, occ)}`;
+                            return block.type === 'markdown' ? <MessageProse key={blockKey} source={block.content} /> : (
+                                <SandboxFrame
+                                    key={blockKey}
+                                    blockType={block.type}
+                                    htmlContent={block.type === 'mixed' ? renderMixedMessage(block.content) : block.content}
+                                    componentTargets={componentTargets}
+                                    messageNode={node}
+                                    messageId={node.id}
+                                    floor={node.floor}
+                                    characterId={characterId}
+                                    chatId={chatId}
+                                    presetId={presetId}
+                                    onTriggerSlash={onTriggerSlash}
+                                    onRequestGenerate={onRequestGenerate}
+                                    onGetChatMessages={onGetChatMessages}
+                                    onSetChatMessage={onSetChatMessage}
+                                    onGetWorldbook={onGetWorldbook}
+                                    onReplaceWorldbook={onReplaceWorldbook}
+                                    onReadingActivity={onReadingActivity}
+                                />
+                            );
+                        });
+                    })()}
+                    {!freeChat&&<InlineMedia node={node} source={formatted} streaming={Boolean(streaming)}/>}
+                </div>
+
+            <MessageMetricsBar node={node} />
+        </article>
+    );
+});
+
 export function VirtualChatStream({
     readingActive = true,
     introduction,
@@ -85,7 +217,6 @@ export function VirtualChatStream({
     const branchEpoch = workspaceStore.useStore(state => state.branchEpoch);
     const isGenerating = workspaceStore.useStore(state => state.isGenerating);
     const helperGenerationCount = workspaceStore.useStore(state => state.helperGenerationCount);
-    const streamingReasoning = workspaceStore.useStore(state => state.streamingReasoning);
     const containerRef = useRef<HTMLDivElement | null>(null);
     const introductionRef = useRef<HTMLDivElement | null>(null);
     const [introductionHeight, setIntroductionHeight] = useState(0);
@@ -127,12 +258,6 @@ export function VirtualChatStream({
         if (actionSheetNode) actionDialogRef.current?.showModal();
     }, [actionSheetNode]);
 
-    const touchStateRef = useRef<{
-        id: string;
-        startX: number;
-        startY: number;
-    } | null>(null);
-
     useEffect(() => {
         const el = containerRef.current;
         if (!el) return;
@@ -158,7 +283,7 @@ export function VirtualChatStream({
         }
     }, []);
 
-    const { offsets, totalHeight, startIndex, endIndex } = useMemo(() => {
+    const { offsets, totalHeight } = useMemo(() => {
         void heightVersion;
         const count = messages.length;
         const offs = new Array<number>(count);
@@ -167,23 +292,40 @@ export function VirtualChatStream({
             offs[i] = running;
             running += heightCacheRef.current.get(messages[i]!.id) ?? ESTIMATED_ROW_HEIGHT;
         }
-        let start = 0;
-        const messageScrollTop = Math.max(0, scrollTop - introductionHeight);
-        while (start < count - 1 && (offs[start + 1] ?? 0) < messageScrollTop) {
-            start++;
-        }
-        let end = start;
-        const maxBottom = messageScrollTop + viewportHeight;
-        while (end < count && (offs[end] ?? 0) < maxBottom) {
-            end++;
-        }
         return {
             offsets: offs,
             totalHeight: Math.max(running, viewportHeight * 0.5),
-            startIndex: Math.max(0, start - OVERSCAN_COUNT),
-            endIndex: Math.min(count, end + OVERSCAN_COUNT),
         };
-    }, [messages, scrollTop, viewportHeight, heightVersion, introductionHeight]);
+    }, [messages, viewportHeight, heightVersion]);
+
+    const { startIndex, endIndex } = useMemo(() => {
+        const count = messages.length;
+        const messageScrollTop = Math.max(0, scrollTop - introductionHeight);
+        const maxBottom = messageScrollTop + viewportHeight;
+
+        // Find the first row whose following row starts at or after the viewport top.
+        let low = 0;
+        let high = count;
+        while (low < high) {
+            const middle = (low + high) >>> 1;
+            if ((offsets[middle + 1] ?? Number.POSITIVE_INFINITY) < messageScrollTop) low = middle + 1;
+            else high = middle;
+        }
+        const start = Math.min(low, Math.max(0, count - 1));
+
+        // Find the first row that starts at or beyond the viewport bottom.
+        low = start;
+        high = count;
+        while (low < high) {
+            const middle = (low + high) >>> 1;
+            if ((offsets[middle] ?? Number.POSITIVE_INFINITY) < maxBottom) low = middle + 1;
+            else high = middle;
+        }
+        return {
+            startIndex: Math.max(0, start - OVERSCAN_COUNT),
+            endIndex: Math.min(count, low + OVERSCAN_COUNT),
+        };
+    }, [messages.length, offsets, scrollTop, viewportHeight, introductionHeight]);
 
     const visibleSlice = useMemo(
         () => messages.slice(startIndex, endIndex),
@@ -314,31 +456,6 @@ export function VirtualChatStream({
         }));
     }, [replyId, messages, offsets, scrollTop, viewportHeight, introductionHeight, heightVersion, onReplyPosition]);
 
-    const handleTouchStart = (node: ChatMessageNode, e: React.TouchEvent) => {
-        if ((e.target as HTMLElement).closest('input, textarea, select, a, button, [contenteditable]')) return;
-        const t = e.touches[0];
-        if (!t) return;
-        touchStateRef.current = {
-            id: node.id,
-            startX: t.clientX,
-            startY: t.clientY,
-        };
-    };
-
-    const handleTouchEnd = (node: ChatMessageNode, e: React.TouchEvent) => {
-        const st = touchStateRef.current;
-        if (!st || st.id !== node.id) return;
-        touchStateRef.current = null;
-        if (window.getSelection()?.toString()) return;
-        const t = e.changedTouches[0];
-        if (!t) return;
-        const dx = t.clientX - st.startX;
-        const dy = t.clientY - st.startY;
-        if (!freeChat && node.floor > 0 && Math.abs(dx) > 56 && Math.abs(dy) < 40) {
-            openStoryRoutes(node.id, e.currentTarget as HTMLElement);
-        }
-    };
-
     const topPadding = offsets[startIndex] ?? 0;
     const bottomPadding = Math.max(
         0,
@@ -371,83 +488,36 @@ export function VirtualChatStream({
             )}
             {introduction && <div ref={introductionRef} className="ttm-stream-introduction">{introduction}</div>}
             { topPadding > 0 && <div style={{ height: `${topPadding}px`, flexShrink: 0 }} aria-hidden="true" /> }
-            {visibleSlice.map((node) => {
-                const speakerName = node.role === 'user' ? userName : node.role === 'assistant' ? storySpeakerName(node.speakerName, characterName) : node.speakerName;
-                const formatted = renderFormattedContent(node);
-                const streaming = freeChat ? undefined : getMessageStreamPreview(node);
-                const blocks = freeChat || streaming ? [] : extractHtmlSandboxBlocks(formatted);
-
-                return (
-                    <article
-                        key={node.id}
-                        ref={(el) => measureRowRef(node.id, el)}
-                        className={`ttm-msg-card is-${node.role}`}
-                        data-floor={node.floor}
-                        data-message-id={node.id}
-                        data-reading-swipe={readingSwipeId(node)}
-                        tabIndex={-1}
-                        onContextMenu={(event) => {
-                            if (matchMedia('(any-pointer: coarse)').matches || window.getSelection()?.toString()
-                                || (event.target as HTMLElement).closest('input, textarea, select, a, button, [contenteditable]')) return;
-                            event.preventDefault(); setActionSheetNode(node);
-                        }}
-                        onTouchStart={(e) => handleTouchStart(node, e)}
-                        onTouchEnd={(e) => handleTouchEnd(node, e)}
-                        onTouchCancel={() => { touchStateRef.current = null; }}
-                    >
-                        <header className="ttm-msg-header">
-                            <div className="ttm-msg-identity"><CharacterAvatar className="ttm-message-avatar" name={speakerName} avatar={node.role === 'assistant' ? characterAvatar : node.role === 'user' ? userAvatar : undefined} fallback={node.role === 'user' ? 'user' : 'initial'} /><strong className="ttm-speaker-name">{speakerName}</strong><small className="ttm-floor-badge">#{node.floor}</small></div>
-                            <div className="ttm-msg-toolbar">
-                            {!freeChat && node.floor > 0 && <button type="button" className="ttm-route-entry" onClick={event => openStoryRoutes(node.id, event.currentTarget)} aria-label={`查看第 ${node.floor} 楼的故事路线`}><Icon name="branch" width={15} height={15} />路线 · {routesAt(allMessages, node.id).length}</button>}
-                            {!freeChat && node.floor === 0 && messages.length === 1 && node.swipes.length > 1 && <div className="ttm-msg-toolbar" role="group" aria-label="切换开场">
-                                <button type="button" className="ttm-icon-btn" aria-label="上一个开场" disabled={node.activeSwipeIndex === 0} onClick={() => void onSwipeMessage(node.id, 'prev').catch(error => setStatusBanner(error.message))}><Icon name="chevron" width={16} height={16} style={{ transform: 'rotate(180deg)' }} /></button>
-                                <small>开场 {node.activeSwipeIndex + 1} / {node.swipes.length}</small>
-                                <button type="button" className="ttm-icon-btn" aria-label="下一个开场" disabled={node.activeSwipeIndex === node.swipes.length - 1} onClick={() => void onSwipeMessage(node.id, 'next').catch(error => setStatusBanner(error.message))}><Icon name="chevron" width={16} height={16} /></button>
-                            </div>}
-                            <button type="button" className="ttm-icon-btn" aria-label={`${speakerName} 第 ${node.floor} 层消息操作`} title="消息操作" aria-haspopup="dialog" onClick={() => setActionSheetNode(node)}><Icon name="more" /></button>
-                            </div>
-                        </header>
-                            <div className="ttm-msg-body ttm-msg-bubble">
-                                {freeChat ? <>
-                                    {node.reasoning && <details className="ttm-reasoning-drawer"><summary>思考过程</summary><p>{node.reasoning}</p></details>}
-                                    {node.extra?.tipsy_generation_incomplete && !formatted.trim() ? <GenerationActivity phase={streamingReasoning ? 'thinking' : 'waiting'} /> : <MessageProse source={formatted} />}
-                                </> : streaming ? <StreamingMessage preview={streaming} renderComponents /> : (() => {
-                                    const occurrences = new Map<string, number>();
-                                    return blocks.map((block) => {
-                                        const rawId = `${block.type}:${block.content}`;
-                                        const occ = occurrences.get(rawId) ?? 0;
-                                        occurrences.set(rawId, occ + 1);
-                                        const blockKey = `${node.id}_${branchEpoch}_${blockContentKey(block.type, block.content, occ)}`;
-                                        return block.type === 'markdown' ? <MessageProse key={blockKey} source={block.content} /> : (
-                                            <SandboxFrame
-                                                key={blockKey}
-                                                blockType={block.type}
-                                                htmlContent={block.type === 'mixed' ? renderMixedMessage(block.content) : block.content}
-                                                componentTargets={getMessageComponentTargets(node)}
-                                                messageNode={node}
-                                                messageId={node.id}
-                                                floor={node.floor}
-                                                characterId={characterId}
-                                                chatId={chatId}
-                                                presetId={presetId}
-                                                onTriggerSlash={onTriggerSlash}
-                                                onRequestGenerate={onRequestGenerate}
-                                                onGetChatMessages={onGetChatMessages}
-                                                onSetChatMessage={onSetChatMessage}
-                                                onGetWorldbook={onGetWorldbook}
-                                                onReplaceWorldbook={onReplaceWorldbook}
-                                                onReadingActivity={handleReadingActivity}
-                                            />
-                                        );
-                                    });
-                                })()}
-                                {!freeChat&&<InlineMedia node={node} source={formatted} streaming={Boolean(streaming)}/>}
-                            </div>
-
-                        <MessageMetricsBar node={node} />
-                    </article>
-                );
-            })}
+            {visibleSlice.map((node) => (
+                <MessageRow
+                    key={node.id}
+                    node={node}
+                    formatted={renderFormattedContent(node)}
+                    streaming={freeChat ? undefined : getMessageStreamPreview(node)}
+                    componentTargets={getMessageComponentTargets(node)}
+                    routeCount={freeChat || node.floor === 0 ? 0 : routesAt(allMessages, node.id).length}
+                    freeChat={freeChat}
+                    isSoleMessage={messages.length === 1}
+                    userName={userName}
+                    characterName={characterName}
+                    characterAvatar={characterAvatar}
+                    userAvatar={userAvatar}
+                    branchEpoch={branchEpoch}
+                    characterId={characterId}
+                    chatId={chatId}
+                    presetId={presetId}
+                    measureRow={measureRowRef}
+                    onOpenActions={setActionSheetNode}
+                    onReadingActivity={handleReadingActivity}
+                    onSwipeMessage={onSwipeMessage}
+                    onTriggerSlash={onTriggerSlash}
+                    onRequestGenerate={onRequestGenerate}
+                    onGetChatMessages={onGetChatMessages}
+                    onSetChatMessage={onSetChatMessage}
+                    onGetWorldbook={onGetWorldbook}
+                    onReplaceWorldbook={onReplaceWorldbook}
+                />
+            ))}
 
             { bottomPadding > 0 && <div style={{ height: `${bottomPadding}px`, flexShrink: 0 }} aria-hidden="true" /> }
 

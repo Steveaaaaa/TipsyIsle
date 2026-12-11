@@ -1,4 +1,5 @@
 import { rollbackStateChanges } from '../state-rollback';
+import { original } from 'immer';
 import { diagnosticErrorKind, recordDiagnostic } from '../../core/diagnostics';
 import { NO_PRESET } from '../../core/empty-workspace';
 import { streamLlmCompletion, type CompletionRequestMessage, type CompletionResult, type CompletionToolCall } from '../../core/platform-bridge';
@@ -8,7 +9,7 @@ import { createSPresetOutputProcessor, hasActiveSPresetOutput } from '../../core
 import { StorySummaryChannel, summaryContentHash } from '../../pipeline/story-summary';
 import { presetSamplingParameters } from '../../core/generation-settings';
 import { resolveUseSystemPrompt } from '../../core/prompt-post-process';
-import { runPromptPipelineAsync } from '../../pipeline/pipeline-worker-client';
+import { runPromptPipelineAsync, createPromptPipelineTiming } from '../../pipeline/pipeline-worker-client';
 import { applyRegexScripts, evaluateMacros, orderedRegexScripts } from '../../pipeline/macro-regex-engine';
 import { analyzeMvuReply } from '../../compatibility/mvu-extra-analysis';
 import { appendMvuRepair, buildMvuRepairTask, markMvuUpdateUnapplied } from '../../pipeline/mvu-repair';
@@ -36,7 +37,7 @@ import { streamStoryWithNativeTools } from '../../plugins/native/generation-tool
 import { continueNativeRoute } from '../../plugins/native/route-graph';
 import { applyNativeContributions } from '../../plugins/native/prompt';
 import { tavernEventBus } from '../../sandbox/event-bus';
-import { commandCompatibilityRuntime, publishNativeGenerationProgress, requireCompatibilityRouteReady, saveCompatibilityBeforeRouteChange } from '../../compatibility/runtime-client';
+import { commandCompatibilityRuntime, createCompatibilityDeltaTiming, publishNativeGenerationProgress, requireCompatibilityRouteReady, saveCompatibilityBeforeRouteChange } from '../../compatibility/runtime-client';
 import type { RuntimeResult, VariableWrite } from '../../compatibility/contracts';
 import { readMvuCommands, settleMvuWithoutScripts, formatMvuMessageContent } from '../../pipeline/mvu-commands';
 import { isMvuPatchFormatError } from '../../pipeline/mvu-patch';
@@ -58,7 +59,7 @@ import { getWorkspaceScripts } from './scripts';
 import { appendChatMessage, messageNotification, clearMessageNotification } from './messages';
 import { readNativeStory } from './runtime';
 import { compatibilityRouteAddress, holdCompatibilityRoute } from '../../compatibility/route-address';
-import { commitPromptTask } from './prompt-commit';
+import { commitPromptTask, createPromptCommitTiming } from './prompt-commit';
 import { activePlugins } from '../../plugins/native/catalog';
 import type { AttachmentSession,AttachmentCandidate } from '../../plugins/native/reply-attachment';
 import { attachmentProviders } from '../../plugins/native/attachment-record';
@@ -358,11 +359,14 @@ async function generateFreeReply(userText: string | undefined, regenerate: boole
     }
 }
 
-export async function sendUserMessageAndGenerate(userText?: string, generationType: 'normal' | 'regenerate' = 'normal', requestLocalAccess = false): Promise<string> {
-    let phaseStarted = performance.now();
+export async function sendUserMessageAndGenerate(userText?: string, generationType: 'normal' | 'regenerate' = 'normal', requestLocalAccess = false, submittedAt = performance.now()): Promise<string> {
+    let phaseStarted = submittedAt;
+    const phases: string[] = [];
+    let dispatched = false;
     const finishPhase = (stage: string) => {
         const now = performance.now(), elapsedMs = Math.round(now - phaseStarted);
         phaseStarted = now;
+        phases.push(`${stage} ${elapsedMs} ms`);
         if (elapsedMs >= 250) recordDiagnostic('生成', '故事预处理', '成功', { stage, elapsedMs });
     };
     await waitForReplicaCommit();
@@ -386,11 +390,18 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
     if (workspaceStore.getState().isGenerating) return '';
     const generationStartedAt = Date.now();
     finishPhase('等待存档、连接与路线就绪');
+    const onModelDispatch = () => {
+        if (dispatched) return;
+        dispatched = true;
+        const now = performance.now();
+        phases.push(`最终请求准备与交给传输层 ${Math.round(now - phaseStarted)} ms`);
+        recordDiagnostic('生成', '发送到请求发出', '成功', { elapsedMs: Math.round(now - submittedAt), detail: phases.join('；') });
+    };
     const release = holdGeneration('story');
-    try { return await generateStoryTurn(userText, generationType, generationStartedAt, finishPhase, release.progress); } finally { await release(); }
+    try { return await generateStoryTurn(userText, generationType, generationStartedAt, finishPhase, release.progress, onModelDispatch); } finally { await release(); }
 }
 
-async function generateStoryTurn(userText: string | undefined, generationType: 'regenerate' | 'normal', generationStartedAt: number, finishPhase: (stage: string) => void, progress: (tokens: number) => void): Promise<string> {
+async function generateStoryTurn(userText: string | undefined, generationType: 'regenerate' | 'normal', generationStartedAt: number, finishPhase: (stage: string) => void, progress: (tokens: number) => void, onModelDispatch: () => void): Promise<string> {
     const controller = new AbortController();
     activeAbortController = controller;
     workspaceStore.setState(draft => { draft.isGenerating = true; });
@@ -557,13 +568,16 @@ async function generateStoryTurn(userText: string | undefined, generationType: '
         if (prevNode) captureMessageSnapshot(prevNode.id);
         const assistantVariables = { ...getScopedVariables('chat', { chatId: state.activeChatId }), ...(prevNode ? getScopedVariables('message', { messageId: prevNode.id }) : {}) };
         workspaceStore.setState(draft => {
+            const messages = original(draft)!.messages.slice();
             if (promptTokens > 0 && promptTarget) {
-                const userNode = draft.messages.find(node => node.id === promptTarget.id);
-                if (userNode) userNode.extra = setSwipeMetrics(userNode, promptTarget.swipe, { promptTokens });
+                const index = messages.findIndex(node => node.id === promptTarget.id);
+                const userNode = messages[index];
+                if (userNode) messages[index] = { ...userNode, extra: setSwipeMetrics(userNode, promptTarget.swipe, { promptTokens }) };
             }
             draft.streamingReasoning = '';
             draft.nativeToolPreview = undefined;
-            draft.messages.push(assistantNode);
+            messages.push(assistantNode);
+            draft.messages = messages;
             draft.activeLeafId = assistantNode.id;
             draft.timedStates = structuredClone(assembled.nextTimedStates);
         });
@@ -574,27 +588,40 @@ async function generateStoryTurn(userText: string | undefined, generationType: '
         stage = '生成回复';
         finishPhase('建立回复与分支快照');
         const streamed = await streamStoryReply(controller, state, assembled, assemblyInput, nativeContributions, placeholderId, floor, summaryChannel,
-            { apiSource, baseUrl, apiKey, model, schemaVals }, generationStartedAt, progress);
+            { apiSource, baseUrl, apiKey, model, schemaVals }, generationStartedAt, progress, onModelDispatch);
         controller.signal.throwIfAborted();
 
+        const replyAt = performance.now();
         stage = '应用回复与分支状态';
         const firstContent = await settleStoryCandidates(streamed, summaryChannel, controller, state, card, assembled, placeholderId, floor, () => { firstCandidateSettled = true; }, generationStartedAt, promptTarget);
-        workspaceStore.setState(draft => {
-            const target = draft.messages.find(message => message.id === placeholderId)!;
-            target.extra = { ...target.extra }; delete target.extra.tipsy_generation_incomplete;
+        const settledAt = performance.now();
+        updateReplyNode(placeholderId, target => {
+            const extra = { ...target.extra }; delete extra.tipsy_generation_incomplete;
+            return { ...target, extra };
         });
         completed = true;
         resultContent = firstContent;
         generationNotificationMessage = placeholderId;
         stage = '触发回复事件与渲染';
-        await commandCompatibilityRuntime('settledMessageReceived', [floor]);
+        const eventTiming = createCompatibilityDeltaTiming();
+        const eventAt = performance.now();
+        const { replyEventTiming } = await commandCompatibilityRuntime('settledMessageReceived', [floor], false, false, undefined, eventTiming);
+        const nativeEventAt = performance.now();
         const received = workspaceStore.getState().messages.find(message => message.id === placeholderId);
         if (received?.luminaDirections || received?.nativeAttachments) {
             const { luminaDirections, nativeAttachments, ...publicMessage } = received;
             await tavernEventBus.emit('message_received', publicMessage);
         } else await tavernEventBus.emit('message_received', received);
+        const templatesAt = performance.now();
         await refreshMessageTemplates(true);
+        const renderedAt = performance.now();
         await commandCompatibilityRuntime('event', ['character_message_rendered', floor]);
+        const notifiedAt = performance.now();
+        const replyEventDetail = replyEventTiming
+            ? `兼容命令 ${Math.round(nativeEventAt - eventAt)} ms，准备差量 ${Math.round(eventTiming.prepareDeltaMs)} ms（检查 ${eventTiming.checked} 楼次、重算 ${eventTiming.refreshed} 楼次、发送 ${eventTiming.messages} 条楼层记录），提交消息 ${Math.round(eventTiming.postMs)} ms，兼容页应用差量 ${Math.round(replyEventTiming.applyDeltaMs)} ms，作者事件及写入确认 ${Math.round(replyEventTiming.dispatchMs)} ms；`
+            : '';
+        recordDiagnostic('生成', '回复收尾分解', '成功', { elapsedMs: Math.round(notifiedAt - replyAt),
+            detail: `回复及分支结算 ${Math.round(settledAt - replyAt)} ms；发布楼层与回复事件 ${Math.round(templatesAt - settledAt)} ms（${replyEventDetail}应用内事件 ${Math.round(templatesAt - nativeEventAt)} ms）；刷新显示模板 ${Math.round(renderedAt - templatesAt)} ms；通知渲染事件 ${Math.round(notifiedAt - renderedAt)} ms` }, placeholderId.slice(-8));
         resultContent = workspaceStore.getState().messages.find(message => message.id === placeholderId)?.content ?? firstContent;
     } catch (err) {
         if (!controller.signal.aborted) recordDiagnostic('生成', '故事续写', '失败', { stage, code: diagnosticErrorKind(err) });
@@ -602,9 +629,12 @@ async function generateStoryTurn(userText: string | undefined, generationType: '
         const msg = err instanceof Error ? err.message : String(err);
         workspaceStore.setState((draft) => {
             draft.nativeToolPreview = undefined;
-            const target = draft.messages.find((m) => m.id === placeholderId);
-            if (target && !target.reasoning) target.reasoning = draft.streamingReasoning;
-            if (target && !completed) {
+            const messages = original(draft)!.messages;
+            const index = messages.findIndex(message => message.id === placeholderId);
+            if (index < 0) return;
+            const previous = messages[index];
+            const target = { ...previous, reasoning: previous.reasoning || draft.streamingReasoning };
+            if (!completed) {
                 const currentMetrics = readSwipeMetrics(target, target.activeSwipeIndex);
                 const partialTokens = currentMetrics?.outputTokens ?? (target.content || target.reasoning
                     ? estimateTokenCount(target.content) + (target.reasoning ? estimateTokenCount(target.reasoning) : 0) : 0);
@@ -622,6 +652,8 @@ async function generateStoryTurn(userText: string | undefined, generationType: '
                 });
                 target.updatedAt = Date.now();
             }
+            const next = messages.slice(); next[index] = target;
+            draft.messages = next;
         });
         setStatusBanner(controller.signal.aborted ? '已停止生成，已保留收到的回复。' : completed ? `回复已保存，作者事件执行失败：${msg}` : `生成或变量结算失败：${msg}`, { kind: controller.signal.aborted ? 'info' : 'error' });
     } finally {
@@ -686,7 +718,10 @@ async function prepareStoryPrompt(prepared: { injections?: AssemblePromptInput['
     let assembled: AssembledPromptResult;
     let nativeContributions: Awaited<ReturnType<typeof nativeGenerationContributions>>;
     const originalState = workspaceStore.getState();
-    const assemblyInput = createPromptAssemblyInput(prepared.injections);
+    const pipelineTiming = createPromptPipelineTiming(crypto.randomUUID());
+    const inputAt = performance.now();
+    const assemblyInput = createPromptAssemblyInput(prepared.injections, 'share-assets');
+    pipelineTiming.inputMs = performance.now() - inputAt;
     finishPhase('复制本轮提示词输入');
     assemblyInput.interceptedHistory = prepared.interceptedHistory;
     assemblyInput.generationType = generationType;
@@ -695,16 +730,68 @@ async function prepareStoryPrompt(prepared: { injections?: AssemblePromptInput['
     finishPhase('准备原生插件');
     if (stages) assemblyInput.nativePrompt = stages.plan;
     try {
-        [assembled, nativeContributions] = await Promise.all([runPromptPipelineAsync(assemblyInput, controller.signal, false, readNativeAfterScan), legacyContributions]);
+        [assembled, nativeContributions] = await Promise.all([runPromptPipelineAsync(assemblyInput, controller.signal, true, readNativeAfterScan, pipelineTiming), legacyContributions]);
     } finally { stages?.close(); }
     if ((assembled.recallBeforeFloor ?? 0) > 1) assemblyInput.recallVersion = scenePath(originalState).version;
     finishPhase('世界书、历史、分词与插件组装');
-    await commitPromptTask(assembled, assemblyInput, controller.signal);
+    recordPromptPipelineTiming(pipelineTiming);
+    const commitTiming = createPromptCommitTiming(pipelineTiming.requestId);
+    await commitPromptTask(assembled, assemblyInput, controller.signal, commitTiming);
     finishPhase('校验并保存提示词状态');
+    recordPromptCommitTiming(commitTiming);
     workspaceStore.setState(draft => { draft.lastAssembledPrompt = assembled; });
     if (assembled.compatibilityWarnings?.length) setStatusBanner(assembled.compatibilityWarnings[0], { kind: 'warning' });
     controller.signal.throwIfAborted();
     return { assembled, assemblyInput, nativeContributions };
+}
+
+const roundMs = (value: number) => Math.round(value);
+const shortRequestId = (requestId: string) => requestId.slice(0, 8);
+
+function recordPromptPipelineTiming(timing: ReturnType<typeof createPromptPipelineTiming>) {
+    const { requestId, realm, inputMs, vectorMs, roundTripMs, dispatch, frame, execution } = timing;
+    const total = inputMs + vectorMs + roundTripMs;
+    const realmLabel = realm === 'compat' ? '兼容层' : realm === 'worker' ? '计算线程' : '本线程';
+    const detail = [`${realmLabel}；组装输入 ${roundMs(inputMs)} ms；向量准备 ${roundMs(vectorMs)} ms`];
+    const dispatchMs = dispatch ? dispatch.readyMs + dispatch.prepareAssetsMs + dispatch.prepareDeltaMs + dispatch.postMs : 0;
+    if (dispatch) detail.push(`宿主等待就绪 ${roundMs(dispatch.readyMs)} ms；整理资料 ${roundMs(dispatch.prepareAssetsMs)} ms`
+        + `；准备差量 ${roundMs(dispatch.prepareDeltaMs)} ms（发送 ${dispatch.messages} 条楼层记录、${dispatch.scopes} 个变量作用域）`
+        + `；发送命令 ${roundMs(dispatch.postMs)} ms（${dispatch.assetFields} 个资料字段）`);
+    if (execution) {
+        const { executionMs, phases, history } = execution;
+        const waitingMs = Math.max(0, roundTripMs - dispatchMs - (frame?.frameMs ?? executionMs));
+        if (realm !== 'local') detail.push(`传输与未归类等待 ${roundMs(waitingMs)} ms`);
+        if (frame) detail.push(`兼容页接收差量 ${roundMs(frame.applyDeltaMs)} ms；复制资料 ${roundMs(frame.assembleInputMs)} ms`
+            + `；兼容页其他等待 ${roundMs(Math.max(0, frame.frameMs - executionMs - frame.applyDeltaMs - frame.assembleInputMs))} ms`);
+        const measuredMs = Object.values(phases).reduce((sum, value) => sum + value, 0);
+        const { templatePrepMs, templateHostPrepareMs = 0, templateCheckpointMs = 0, templateFinalPassMs = 0 } = phases;
+        detail.push(`实际执行 ${roundMs(executionMs)} ms（模板准备与执行 ${roundMs(templatePrepMs + templateHostPrepareMs + templateCheckpointMs + templateFinalPassMs)} ms；世界书扫描 ${roundMs(phases.worldbookScanMs)} ms；`
+            + `历史裁剪与分词 ${roundMs(phases.historyTokenizeMs)} ms；插件与事件钩子 ${roundMs(phases.pluginHooksMs)} ms；其他 ${roundMs(Math.max(0, executionMs - measuredMs))} ms）`);
+        detail.push(`模板细分（保存事务回滚点 ${roundMs(templateCheckpointMs)} ms，运行时初始化与预载 ${roundMs(templateHostPrepareMs)} ms，`
+            + `模板及世界书准备 ${roundMs(templatePrepMs)} ms，最终模板处理 ${roundMs(templateFinalPassMs)} ms）`);
+        detail.push(`历史准备 ${history.prepared} 条（变量上下文、宏与正则 ${roundMs(history.contextMs)} ms，正文清理 ${roundMs(history.cleanupMs)} ms）`
+            + `；预算处理 ${roundMs(history.budgetMs)} ms；全流程分词（初始化 ${roundMs(history.initializeMs)} ms，计算 ${roundMs(history.computeMs)} ms、${history.computed} 次，缓存命中 ${history.cached} 次）`);
+    } else detail.push(`总往返 ${roundMs(roundTripMs)} ms；执行端耗时未返回`);
+    recordDiagnostic('生成', '提示词组装分解', '成功', { stage: '世界书、历史、分词与插件组装', elapsedMs: roundMs(total),
+        detail: detail.join('；') }, shortRequestId(requestId));
+}
+
+function recordPromptCommitTiming(timing: ReturnType<typeof createPromptCommitTiming>) {
+    const total = timing.queueMs + timing.claimMs + timing.pendingSaveMs + timing.validatePublishMs + timing.snapshotSaveMs + timing.acknowledgeMs;
+    const { snapshot, acknowledgement } = timing;
+    const native = snapshot.native;
+    const writeDetail = native && native.measuredCalls === native.calls
+        ? `；原生往返 ${roundMs(native.invokeMs)} ms（桥接及调度 ${roundMs(Math.max(0, native.invokeMs - native.nativeMs))} ms，原生处理 ${roundMs(native.nativeMs)} ms，其中 SQLite 写入 ${roundMs(native.sqliteMs)} ms）；${native.calls} 次调用、${native.valueBytes} 字节记录值`
+        : '';
+    const frame = acknowledgement.frame;
+    const frameDetail = frame
+        ? `，兼容页提交 ${roundMs(frame.finishMs)} ms，${frame.deferred ? '差量入队' : '应用差量'} ${roundMs(frame.applyDeltaMs)} ms，其他等待与往返 ${roundMs(Math.max(0, timing.acknowledgeMs - acknowledgement.prepareDeltaMs - acknowledgement.postMs - frame.finishMs - frame.applyDeltaMs))} ms`
+        : '';
+    recordDiagnostic('生成', '提示词提交分解', '成功', { stage: '校验并保存提示词状态', elapsedMs: roundMs(total),
+        detail: `等待事务队列 ${roundMs(timing.queueMs)} ms；领取模板事务 ${roundMs(timing.claimMs)} ms；等候已有保存 ${roundMs(timing.pendingSaveMs)} ms；`
+            + `校验及发布变量 ${roundMs(timing.validatePublishMs)} ms；快照编码与保存 ${roundMs(timing.snapshotSaveMs)} ms（准备 ${roundMs(snapshot.prepareMs)} ms，存储队列 ${roundMs(snapshot.queueMs)} ms，编码 ${roundMs(snapshot.encodeMs)} ms，写入阶段 ${roundMs(snapshot.writeMs)} ms，${snapshot.records} 条记录${writeDetail}）；`
+            + `兼容层完成确认 ${roundMs(timing.acknowledgeMs)} ms（宿主准备差量 ${roundMs(acknowledgement.prepareDeltaMs)} ms，楼层 ${roundMs(acknowledgement.floorsMs)} ms，检查 ${acknowledgement.checked} 楼次、重算 ${acknowledgement.refreshed} 楼次，发送 ${acknowledgement.messages} 条楼层记录、${acknowledgement.scopes} 个变量作用域，提交消息 ${roundMs(acknowledgement.postMs)} ms${frameDetail}）` },
+        shortRequestId(timing.requestId));
 }
 
 const WI_POSITION_TO_NUMBER: Record<LorebookInsertPosition, number> = {
@@ -754,7 +841,7 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
     assemblyInput: AssemblePromptInput, nativeContributions: Awaited<ReturnType<typeof nativeGenerationContributions>>,
     placeholderId: string, floor: number, summaryChannel: StorySummaryChannel,
     connection: { apiSource: string; baseUrl: string; apiKey: string; model: string; schemaVals: ReturnType<typeof getSchemaValues> },
-    generationStartedAt: number, progress: (tokens: number) => void): Promise<StoryStreamResult> {
+    generationStartedAt: number, progress: (tokens: number) => void, onModelDispatch: () => void): Promise<StoryStreamResult> {
     const { apiSource, baseUrl, apiKey, model, schemaVals } = connection;
     let previewSummary = new StorySummaryChannel(summaryChannel.tag);
     const checkpoints = [{ nsfwMode: false, count: 0, midFired: false }];
@@ -777,11 +864,15 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
             progress(streamedOutputTokens);
             const nextBucket = tokenDisplayBucket(streamedOutputTokens);
             workspaceStore.setState((draft) => {
-                const target = draft.messages.find((m) => m.id === placeholderId);
+                const messages = original(draft)!.messages;
+                const index = messages.findIndex(message => message.id === placeholderId);
+                const target = messages[index];
                 if (target) {
-                    target.content = built;
-                    target.swipes[target.activeSwipeIndex] = built;
-                    target.extra = setSwipeMetrics(target, target.activeSwipeIndex, { outputTokens: nextBucket, startedAt: generationStartedAt });
+                    const swipes = target.swipes.slice(); swipes[target.activeSwipeIndex] = built;
+                    const next = messages.slice();
+                    next[index] = { ...target, content: built, swipes,
+                        extra: setSwipeMetrics(target, target.activeSwipeIndex, { outputTokens: nextBucket, startedAt: generationStartedAt }) };
+                    draft.messages = next;
                 }
             });
             await tavernEventBus.emit('generation_stream_token', chunk);
@@ -872,18 +963,19 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
             if (deltaReasoning) {
                 draft.streamingReasoning += deltaReasoning;
             }
-            const target = draft.messages.find((m) => m.id === placeholderId);
-            if (target) {
-                if (nextContent !== null) {
-                    target.content = nextContent;
-                    target.swipes[target.activeSwipeIndex] = target.content;
-                } else if (deltaContent) {
-                    target.content += deltaContent;
-                    target.swipes[target.activeSwipeIndex] = target.content;
+            const messages = original(draft)!.messages;
+            const index = messages.findIndex(message => message.id === placeholderId);
+            const target = messages[index];
+            if (target && (nextContent !== null || deltaContent || shouldSyncMetrics)) {
+                const reply = { ...target };
+                if (nextContent !== null || deltaContent) {
+                    reply.content = nextContent ?? target.content + deltaContent;
+                    reply.swipes = target.swipes.slice();
+                    reply.swipes[target.activeSwipeIndex] = reply.content;
                 }
-                if (shouldSyncMetrics) {
-                    target.extra = setSwipeMetrics(target, target.activeSwipeIndex, { outputTokens: nextBucket, startedAt: generationStartedAt });
-                }
+                if (shouldSyncMetrics) reply.extra = setSwipeMetrics(reply, target.activeSwipeIndex, { outputTokens: nextBucket, startedAt: generationStartedAt });
+                const next = messages.slice(); next[index] = reply;
+                draft.messages = next;
             }
         });
         if (deltaContent) void tavernEventBus.emit('generation_stream_token', deltaContent);
@@ -912,6 +1004,7 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
 
     let recordUsage:ReturnType<typeof recordStoryBudget> | undefined;
     const result = await streamStoryWithNativeTools({
+        onModelDispatch,
         onRequestBudget:(used,limit)=>{recordUsage=recordStoryBudget(state,used,limit);},
         contextBudget: { limit: Math.min(assemblyInput.maxContextTokens!, effectiveContextLimit(schemaVals)), response: assemblyInput.maxResponseTokens!, tokenizer: assemblyInput.tokenizer,
             historyIds: assemblyInput.messages.map(message => message.id), latestUserId: assemblyInput.messages.filter(message => message.role === 'user').at(-1)?.id },
@@ -985,12 +1078,9 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
         }
         const primary = finalizedCandidates[0]!;
         if (primary.content !== lastLiveText) {
-            workspaceStore.setState(draft => {
-                const target = draft.messages.find(message => message.id === placeholderId);
-                if (target) {
-                    target.content = primary.content;
-                    target.swipes[target.activeSwipeIndex] = primary.content;
-                }
+            updateReplyNode(placeholderId, target => {
+                const swipes = target.swipes.slice(); swipes[target.activeSwipeIndex] = primary.content;
+                return { ...target, content: primary.content, swipes };
             });
         }
         return {
@@ -1020,28 +1110,26 @@ async function settleStoryCandidates(result: StoryStreamResult, summaryChannel: 
     publishNativeGenerationProgress(placeholderId, floor, streamed.content, streamed.reasoning, true);
     if (streamed.reasoning) await commandCompatibilityRuntime('event', ['stream_reasoning_done', streamed.reasoning, null, floor, 'done']);
     const candidates = streamed.candidates;
-    const candidateBase = readBranchState(workspaceStore.getState(), workspaceStore.getState().messages.find(node => node.id === placeholderId)!);
-    const candidateVariables = structuredClone(getScopedVariables('message', { messageId: placeholderId }));
+    const alternateBase = candidates.length > 1 ? {
+        branch: readBranchState(workspaceStore.getState(), workspaceStore.getState().messages.find(node => node.id === placeholderId)!),
+        variables: getScopedVariables('message', { messageId: placeholderId }),
+    } : undefined;
     const candidateTemplateState = { injections: workspaceStore.getState().templateInjections, activations: workspaceStore.getState().templateActivations };
-    workspaceStore.setState(draft => {
-        const target = draft.messages.find(message => message.id === placeholderId)!;
-        target.swipes = candidates.map(candidate => ({ content: candidate.content, reasoning: candidate.reasoning,
-            extra: { reasoning_signature: candidate.reasoning_signature, tool_calls: candidate.tool_calls } }));
-    });
+    updateReplyNode(placeholderId, node => ({ ...node,
+        swipes: candidates.map(candidate => ({ content: candidate.content, reasoning: candidate.reasoning,
+            extra: { reasoning_signature: candidate.reasoning_signature, tool_calls: candidate.tool_calls } })) }));
     let firstContent = streamed.content;
     let skippedMvu = false;
     try {
         for (const [index, candidate] of candidates.entries()) {
             controller.signal.throwIfAborted();
-            if (index > 0) applyBranchState(candidateBase);
-            workspaceStore.setState(draft => {
-                const target = draft.messages.find(message => message.id === placeholderId)!;
-                target.activeSwipeIndex = index; target.content = candidate.content; target.reasoning = candidate.reasoning;
-                draft.timedStates = structuredClone(assembled.nextTimedStates);
-                draft.templateInjections = structuredClone(candidateTemplateState.injections);
-                draft.templateActivations = structuredClone(candidateTemplateState.activations);
+            if (index > 0 && alternateBase) applyBranchState(alternateBase.branch);
+            updateReplyNode(placeholderId, node => ({ ...node, activeSwipeIndex: index, content: candidate.content, reasoning: candidate.reasoning }), {
+                timedStates: structuredClone(assembled.nextTimedStates),
+                templateInjections: structuredClone(candidateTemplateState.injections),
+                templateActivations: structuredClone(candidateTemplateState.activations),
             });
-            if (index > 0) saveHelperVariables(structuredClone(candidateVariables), { type: 'message', message_id: floor });
+            if (index > 0 && alternateBase) saveHelperVariables(alternateBase.variables, { type: 'message', message_id: floor });
             // Each candidate starts at the same pre-reply state; additive MVU commands cannot leak between swipes.
             let before = getScopedVariables('message', { messageId: placeholderId });
             let analyzed = candidate.content;
@@ -1092,37 +1180,51 @@ async function settleStoryCandidates(result: StoryStreamResult, summaryChannel: 
             for (const write of writes) validateHelperVariableWrite(write.variables, write.option);
             for (const write of writes) saveHelperVariables(write.variables, write.option);
             workspaceStore.setState(draft => {
+                const messages = original(draft)!.messages.slice();
                 if (index === 0 && result.usage?.promptTokens && result.usage.promptTokens > 0 && promptTarget) {
-                    const userNode = draft.messages.find(message => message.id === promptTarget.id);
-                    if (userNode) userNode.extra = setSwipeMetrics(userNode, promptTarget.swipe, { promptTokens: result.usage.promptTokens });
+                    const userIndex = messages.findIndex(message => message.id === promptTarget.id);
+                    const userNode = messages[userIndex];
+                    if (userNode) messages[userIndex] = { ...userNode, extra: setSwipeMetrics(userNode, promptTarget.swipe, { promptTokens: result.usage.promptTokens }) };
                 }
-                const target = draft.messages.find(message => message.id === placeholderId)!;
-                target.content = content; target.reasoning = reasoning;
+                const replyIndex = messages.findIndex(message => message.id === placeholderId);
+                const target = { ...messages[replyIndex], content, reasoning, updatedAt: Date.now() };
+                target.swipes = target.swipes.slice();
                 target.swipes[index] = { content, reasoning, extra: { reasoning_signature: candidate.reasoning_signature, tool_calls: candidate.tool_calls } };
-                if(savedDirection) ((target.nativeAttachments ??= {})[swipeId(target,index)] ??= {})[savedDirection.id]=savedDirection.record;
+                const key = swipeId(target, index);
+                if (savedDirection) target.nativeAttachments = { ...target.nativeAttachments,
+                    [key]: { ...target.nativeAttachments?.[key], [savedDirection.id]: savedDirection.record } };
                 const fallbackTokens = estimateTokenCount(candidate.content) + (candidate.reasoning ? estimateTokenCount(candidate.reasoning) : 0);
                 const estimate = index === 0 ? Math.max(estimatedFromStream, fallbackTokens) : fallbackTokens;
-                target.extra = setSwipeMetrics(target, index, { durationMs, ...completionMetrics(result.usage,estimate,candidates.length===1), startedAt: undefined });
+                target.extra = setSwipeMetrics(target, index, { durationMs, ...completionMetrics(result.usage, estimate, candidates.length === 1), startedAt: undefined });
                 const summary = summaries[index];
-                if (summary.summary && summary.source) (target.storySummaries ??= {})[swipeId(target, index)] = {
-                    text: summary.summary, source: summary.source, contentHash: summaryContentHash(content),
-                };
-                target.updatedAt = Date.now();
+                if (summary.summary && summary.source) target.storySummaries = { ...target.storySummaries,
+                    [key]: { text: summary.summary, source: summary.source, contentHash: summaryContentHash(content) } };
+                messages[replyIndex] = target;
+                draft.messages = messages;
             });
             captureMessageSnapshot(placeholderId);
             sealBranchPoint(true);
             if (index === 0) { firstContent = content; firstSettled(); }
         }
     } finally {
-        workspaceStore.setState(draft => {
-            const target = draft.messages.find(message => message.id === placeholderId)!;
-            target.activeSwipeIndex = 0;
-            const first = target.swipes[0];
-            target.content = typeof first === 'string' ? first : first.content;
-            target.reasoning = typeof first === 'string' ? '' : first.reasoning ?? '';
+        updateReplyNode(placeholderId, node => {
+            const first = node.swipes[0];
+            return { ...node, activeSwipeIndex: 0, content: typeof first === 'string' ? first : first.content,
+                reasoning: typeof first === 'string' ? '' : first.reasoning ?? '' };
         });
         restoreMessageSnapshot(placeholderId);
     }
     if (skippedMvu) setStatusBanner('回复已保留，但有回复版本的变量更新无法应用，已保留原变量。可在输入框附近使用「增量校正变量」。', { kind: 'warning' });
     return firstContent;
+}
+
+function updateReplyNode(id: string, update: (node: ChatMessageNode) => ChatMessageNode, fields?: Partial<ReturnType<typeof workspaceStore.getState>>) {
+    // Updating a nested draft can walk every older floor looking for proxies.
+    workspaceStore.setState(draft => {
+        const messages = original(draft)!.messages.slice();
+        const index = messages.findIndex(node => node.id === id);
+        if (index < 0) return;
+        messages[index] = update(messages[index]);
+        return { ...fields, messages };
+    });
 }

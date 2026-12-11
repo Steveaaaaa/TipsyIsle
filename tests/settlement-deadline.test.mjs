@@ -4,7 +4,7 @@ import { build } from 'esbuild';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 
-const bundle = await build({ entryPoints: ['src/compatibility/runtime-client.ts'], bundle: true, write: false, format: 'iife', globalName: 'client', platform: 'browser', define: { 'process.env.NODE_ENV': '"test"' } });
+const bundle = await build({ stdin: { contents: `export * from './src/compatibility/runtime-client'; export { diagnosticsStore } from './src/core/diagnostics';`, resolveDir: process.cwd() }, bundle: true, write: false, format: 'iife', globalName: 'client', platform: 'browser', define: { 'process.env.NODE_ENV': '"test"' } });
 async function connection(fastGuard = false) {
     const win = new EventTarget(), document = new EventTarget(), posted = [], timers = new Map(), calls = [];
     let now = 0, sequence = 0;
@@ -21,7 +21,7 @@ async function connection(fastGuard = false) {
         setTimeout(run, delay) { const id = ++sequence; timers.set(id, { at: now + delay, run }); return id; }, clearTimeout: id => timers.delete(id) });
     vm.runInContext(bundle.outputFiles[0].text, context);
     const api = context.client, peer = { postMessage: value => posted.push(value) };
-    const snapshot = { session: 'test', revision: 1, messages: [], scopes: {}, assetCatalog: {}, extensions: {extensions:[]}, branchEpoch: 0 };
+    let snapshot = { session: 'test', revision: 1, messages: [], scopes: {}, assetCatalog: {}, extensions: {extensions:[]}, branchEpoch: 0 };
     let snapshots = 0;
     api.installCompatibilityHost({ session: () => 'test', scripts: () => [], snapshot: () => { snapshots++; return snapshot; }, ...(fastGuard && { branchEpoch: () => snapshot.branchEpoch }), request(method, params, signal) { calls.push({method, signal}); } });
     api.connectCompatibilityFrame(peer, 'test');
@@ -35,8 +35,53 @@ async function connection(fastGuard = false) {
     const id = posted.find(packet => packet.kind === 'compat:command').id;
     deliver({kind:'compat:settle-start', id});
     const progress = async settleId => { deliver({kind:'compat:request', settleId, id: ++sequence, method:'worldbook.read', session:'test', branchEpoch:0}); await new Promise(resolve => setImmediate(resolve)); };
-    return { tick, deliver, id, progress, result, calls, posted, snapshot, snapshots: () => snapshots };
+    return { api, tick, deliver, id, progress, result, calls, posted, snapshot, snapshots: () => snapshots,
+        setSnapshot: values => { snapshot = { ...snapshot, ...values, revision: snapshot.revision + 1 }; } };
 }
+test('claiming a template lease leaves the pending snapshot for the completion command', async () => {
+    const run = await connection(true);
+    run.setSnapshot({ scopes: { chat: { chapter: 7 } } });
+    const before = run.snapshots();
+    const claim = run.api.commandCompatibilityRuntime('claimTemplateTask', ['lease'], true);
+    await new Promise(resolve => setImmediate(resolve));
+    const claimed = run.posted.at(-1);
+    assert.equal(claimed.command, 'claimTemplateTask');
+    assert.equal(claimed.delta, undefined);
+    assert.equal(run.snapshots(), before);
+    run.deliver({ kind: 'compat:result', id: claimed.id });
+    await claim;
+    const finish = run.api.commandCompatibilityRuntime('finishTemplateTask', ['lease', true], true);
+    await new Promise(resolve => setImmediate(resolve));
+    const finished = run.posted.at(-1);
+    assert.equal(finished.delta.scopes.chat.chapter, 7);
+    run.deliver({ kind: 'compat:result', id: finished.id });
+    await finish;
+    run.deliver({ kind: 'compat:result', id: run.id });
+    assert.equal(await run.result, 'ok');
+});
+test('scheduled snapshot timing correlates with the prompt commit without resending the same state', async () => {
+    const run = await connection(true);
+    const release = run.api.observeCompatibilityPromptCommit('0a123456-tests');
+    run.setSnapshot({ scopes: { chat: { chapter: 7 } } });
+    run.api.syncCompatibilityFrame(true);
+    const sent = run.posted.at(-1);
+    assert.equal(sent.kind, 'compat:snapshot');
+    assert.equal(sent.measure, true);
+    assert.equal(sent.delta.scopes.chat.chapter, 7);
+    assert.equal(sent.delta.messages.length, 0);
+    run.api.syncCompatibilityFrame(true);
+    assert.equal(run.posted.at(-1), sent);
+    run.deliver({ kind: 'compat:snapshot-timing', revision: sent.delta.revision, applyMs: 5, deferred: false });
+    const record = run.api.diagnosticsStore.getState().entries.at(-1);
+    assert.equal(record.operation, '0a123456');
+    assert.match(record.detail, /兼容页应用差量 5 ms；发送 0 条楼层记录、1 个变量作用域/);
+    release();
+    run.setSnapshot({ scopes: { chat: { chapter: 8 } } });
+    run.api.syncCompatibilityFrame(true);
+    assert.equal(run.posted.at(-1).measure, false);
+    run.deliver({ kind: 'compat:result', id: run.id });
+    await run.result;
+});
 test('a route guard reads the live epoch without projecting history and still rejects stale requests', async () => {
     const run = await connection(true);
     const before = run.snapshots();
