@@ -278,10 +278,18 @@ export function mergeRevisions(state: SyncState, incoming: SyncRevision[]): Set<
 }
 
 export function bytes64(bytes: Uint8Array): string {
-    let value = ''; for (let offset = 0; offset < bytes.length; offset += 32768) value += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
-    return btoa(value);
+    const parts: string[] = [];
+    for (let offset = 0; offset < bytes.length; offset += 32768) {
+        parts.push(String.fromCharCode(...bytes.subarray(offset, offset + 32768)));
+    }
+    return btoa(parts.join(''));
 }
-export function from64(value: string): Uint8Array<ArrayBuffer> { return Uint8Array.from(atob(value), c => c.charCodeAt(0)); }
+export function from64(value: string): Uint8Array<ArrayBuffer> {
+    const binary = atob(value);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+}
 export async function authToken(secret: string): Promise<string> {
     return bytes64(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`tipsy-auth:${secret}`))));
 }

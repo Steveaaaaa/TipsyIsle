@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { discoverLan } from './lan-discovery.mjs';
 
 const clientOrigins = new Set(['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost', 'http://localhost:5179', 'http://127.0.0.1:5179']);
+const MAX_INCOMING_QUEUE = 8;
 
 /** Dedicated opt-in LAN listener. Never exposes the application gateway or credentials. */
 export function createLanSync(db) {
@@ -29,8 +30,14 @@ export function createLanSync(db) {
           const chunks = []; for await (const chunk of req) chunks.push(chunk);
           const packet = JSON.parse(Buffer.concat(chunks).toString());
           const latest = read();
-          if (latest.lastIncomingIv !== packet.iv) {
-            (latest.queue ??= []).push({ id: crypto.randomUUID(), packet });
+          if (packet?.iv && latest.lastIncomingIv !== packet.iv) {
+            const queue = (latest.queue ?? []).filter(item => item?.packet?.iv !== packet.iv);
+            queue.push({ id: crypto.randomUUID(), packet });
+            if (queue.length > MAX_INCOMING_QUEUE) {
+              queue.splice(0, queue.length - MAX_INCOMING_QUEUE);
+              delete latest.incoming;
+            }
+            latest.queue = queue;
             latest.lastIncomingIv = packet.iv; save(latest);
           }
           // The durable mailbox is independent of the UI; neither peer waits on the other's event loop.

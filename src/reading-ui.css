@@ -835,11 +835,22 @@ a { color: var(--ti-accent); text-underline-offset: 3px; }
 .ttm-profile-name-row > input { flex: 1 1 160px; min-width: 0; }
 .ttm-profile-bar-feedback { margin: 0; font-size: 12px; color: var(--ti-accent); }
 .ttm-worldbook-nav { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 24px; border-bottom: 1px solid var(--ti-border); }
+.ttm-worldbook-nav-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .ttm-worldbook-tabs { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .ttm-worldbook-tabs::-webkit-scrollbar { display: none; }
 .ttm-worldbook-tabs button { white-space: nowrap; flex-shrink: 0; }
 .ttm-worldbook-tabs button[aria-selected=true] { color: var(--ti-accent); background: var(--ti-selection); }
-.ttm-worldbook-import-btn { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; white-space: nowrap; }
+.ttm-worldbook-import-btn, .ttm-worldbook-bulk-btn { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; white-space: nowrap; }
+.ttm-worldbook-bulk-btn.is-active { color: var(--ti-accent); border-color: var(--ti-accent); background: var(--ti-selection); }
+.ttm-worldbook-delete-page { flex: 1; min-height: 0; display: flex; flex-direction: column; font-size: 12px; }
+.ttm-worldbook-delete-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 24px 18px; display: flex; flex-direction: column; gap: 10px; }
+.ttm-worldbook-bulk-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ttm-worldbook-delete-row.is-selected-danger { border-color: color-mix(in srgb, #af3d46 55%, var(--ti-border)); background: color-mix(in srgb, #af3d46 8%, var(--ti-bg-surface)); }
+:root[data-color-scheme=dark] .ttm-worldbook-delete-row.is-selected-danger { border-color: color-mix(in srgb, #ee939c 55%, var(--ti-border)); background: color-mix(in srgb, #ee939c 10%, var(--ti-bg-surface)); }
+.ttm-worldbook-bulk-bar { flex-shrink: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 24px; border-top: 1px solid var(--ti-border); background: var(--ti-bg-surface); }
+.ttm-worldbook-bulk-bar > span { flex: 1; min-width: max-content; font-size: 12px; font-weight: 600; }
+.ttm-worldbook-bulk-delete-confirm { display: inline-flex; align-items: center; gap: 5px; color: #af3d46; border-color: color-mix(in srgb, #af3d46 45%, var(--ti-border)); }
+:root[data-color-scheme=dark] .ttm-worldbook-bulk-delete-confirm { color: #ee939c; border-color: color-mix(in srgb, #ee939c 45%, var(--ti-border)); }
 .ttm-worldbook-bindings-page { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 24px 20px; display: flex; flex-direction: column; gap: 12px; font-size: 12px; }
 .ttm-worldbook-bindings-summary { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .ttm-worldbook-bindings-summary strong { font-size: 13px; font-weight: 600; }
@@ -883,8 +894,10 @@ a { color: var(--ti-accent); text-underline-offset: 3px; }
 .ttm-worldbook-activation-page { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 24px; font-size: 12px; }
 @media (max-width: 760px) {
     .ttm-asset-memory-note { margin-inline: 16px; }
-    .ttm-worldbook-nav { padding: 8px 14px; }
-    .ttm-worldbook-bindings-page, .ttm-worldbook-activation-page { padding: 12px 16px 18px; }
+    .ttm-worldbook-nav { padding: 8px 14px; flex-wrap: wrap; }
+    .ttm-worldbook-bindings-page, .ttm-worldbook-activation-page, .ttm-worldbook-delete-body { padding: 12px 16px 18px; }
+    .ttm-worldbook-bulk-bar { padding: 10px 16px; }
+    .ttm-worldbook-bulk-bar .ttm-mini-btn { min-height: 36px; }
     .ttm-worldbook-active-strip { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
     .ttm-worldbook-active-strip::-webkit-scrollbar { display: none; }
     .ttm-binding-row-check { min-height: 42px; padding: 8px 10px; }

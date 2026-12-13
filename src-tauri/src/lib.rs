@@ -10,6 +10,7 @@ mod lan_sync;
 mod lan_discovery;
 mod local_network;
 mod background;
+mod display;
 #[cfg(target_os="android")]
 mod model_stream;
 #[cfg(any(target_os="android",all(test,windows)))]
@@ -29,6 +30,7 @@ pub fn run() {
         .plugin(updates::plugin())
         .plugin(local_network::plugin())
         .plugin(background::plugin())
+        .plugin(display::plugin())
         .setup(|app| {
             #[cfg(target_os="android")]
             if model_stream::clean(app.handle()).is_err() { eprintln!("无法清理生成缓冲"); }
@@ -53,6 +55,7 @@ pub fn run() {
             #[cfg(windows)] plugin_index::tipsy_index_cancel,
             local_network::tipsy_local_network_permission,
             background::tipsy_generation_control,
+            display::tipsy_set_immersive_status_bar,
             #[cfg(target_os="android")] model_stream::tipsy_stream_start,
             #[cfg(target_os="android")] model_stream::tipsy_stream_read,
             #[cfg(target_os="android")] model_stream::tipsy_stream_close,

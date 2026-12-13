@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
     getActiveCharacter,
     getAvailableWorldbooks,
@@ -14,7 +14,7 @@ import {
 import type { NormalizedLorebook, NormalizedPreset } from '../types';
 import { AssetMoreButton } from './AssetActionMenu';
 import { PresetEntriesPanel } from './AssetInspectorPanel';
-import type { DeleteAssetTarget } from './DeleteAssetDialog';
+import type { DeleteAssetConfirmation, DeleteAssetTarget } from './DeleteAssetDialog';
 import { Icon } from './Icon';
 import { WorldbookEntriesPanel, worldbookPositions } from './WorldbookEntriesPanel';
 import { runStoreAction } from './workspace-ui-actions';
@@ -73,13 +73,14 @@ export function WorkspacePresetPanel({ state, assetMenu, openAssetMenu, activePr
 }
 
 export function WorkspaceWorldbookPanel({
-    state, assetMenu, openAssetMenu, activeLorebooks, setLorebookHitsOpen, importing, onImportWorldbook,
+    state, assetMenu, openAssetMenu, activeLorebooks, setLorebookHitsOpen, importing, onImportWorldbook, onConfirmDelete,
 }: AssetPanelProps & {
     activeLorebooks: NormalizedLorebook[];
     lorebookHitsOpen: boolean;
     setLorebookHitsOpen: (open: boolean) => void;
     importing: boolean;
     onImportWorldbook: () => Promise<void>;
+    onConfirmDelete: (target: DeleteAssetConfirmation) => void;
 }) {
     const promptInfo = state.lastAssembledPrompt;
     const books = getAvailableWorldbooks(state);
@@ -93,14 +94,46 @@ export function WorkspaceWorldbookPanel({
     const [bindingScope, setBindingScope] = useState<'character' | 'global'>(() => hasCharacter ? 'character' : 'global');
     const [bindingSearch, setBindingSearch] = useState('');
     const [bindingSelectedOnly, setBindingSelectedOnly] = useState(false);
+    const [bulkDeleteMode, setBulkDeleteMode] = useState(false);
+    const [bulkSelectedIds, setBulkSelectedIds] = useState<Set<string>>(() => new Set());
+    const [bulkSearch, setBulkSearch] = useState('');
+    const [bulkOrphanOnly, setBulkOrphanOnly] = useState(false);
     const [selectedBookId, setSelectedBookId] = useState(() => (
         activeLorebooks.length > 0 && books.length > activeLorebooks.length ? '__active__' : ''
     ));
 
     const switchTab = (tab: 'entries' | 'bindings' | 'activation') => {
+        setBulkDeleteMode(false);
         setActiveTab(tab);
         setLorebookHitsOpen(tab === 'activation');
     };
+
+    const toggleBulkDeleteMode = () => {
+        setBulkDeleteMode(previous => {
+            const next = !previous;
+            if (next) setLorebookHitsOpen(false);
+            else {
+                setBulkSelectedIds(new Set());
+                setLorebookHitsOpen(activeTab === 'activation');
+            }
+            return next;
+        });
+    };
+
+    useEffect(() => {
+        const availableIds = new Set(books.map(book => book.id));
+        setBulkSelectedIds(previous => {
+            if (!previous.size) return previous;
+            let changed = false;
+            const next = new Set<string>();
+            for (const id of previous) {
+                if (availableIds.has(id)) next.add(id);
+                else changed = true;
+            }
+            return changed ? next : previous;
+        });
+        if (!books.length && bulkDeleteMode) setBulkDeleteMode(false);
+    }, [books, bulkDeleteMode]);
 
     const openBookEntries = (bookId: string) => {
         setSelectedBookId(bookId);
@@ -356,14 +389,87 @@ export function WorkspaceWorldbookPanel({
         );
     };
 
+    const activeBookIdsSet = useMemo(() => new Set(activeLorebooks.map(book => book.id)), [activeLorebooks]);
+
+    const bulkCandidates = useMemo(() => {
+        const boundNames = new Set<string>();
+        for (const card of state.characters) {
+            const binding = getCharacterWorldbooks(card, state);
+            if (binding.primary) boundNames.add(binding.primary);
+            for (const name of binding.additional) boundNames.add(name);
+        }
+        for (const persona of state.personas) if (persona.lorebook) boundNames.add(persona.lorebook);
+        for (const name of Object.values(state.chatWorldbookBindings)) if (name) boundNames.add(name);
+
+        return books
+            .map(book => {
+                const owner = embeddedOwnerByBookId.get(book.id);
+                const isGlobal = globalBookSet.has(book.id);
+                const isActive = activeBookIdsSet.has(book.id);
+                const isBound = boundNames.has(book.name);
+                const isOrphan = !owner && !isGlobal && !isActive && !isBound;
+                return {
+                    book,
+                    ownerName: owner?.name,
+                    isGlobal,
+                    isActive,
+                    isBound,
+                    isOrphan,
+                    sourceLabel: owner ? `来自「${owner.name}」` : '独立世界书',
+                };
+            })
+            .sort((left, right) =>
+                Number(right.isOrphan) - Number(left.isOrphan)
+                || Number(!right.ownerName) - Number(!left.ownerName)
+                || left.book.name.localeCompare(right.book.name, 'zh-CN'),
+            );
+    }, [books, state, embeddedOwnerByBookId, globalBookSet, activeBookIdsSet]);
+
+    const orphanCount = useMemo(() => bulkCandidates.filter(item => item.isOrphan).length, [bulkCandidates]);
+    const bulkQuery = bulkSearch.trim().toLocaleLowerCase();
+    const visibleBulkCandidates = useMemo(() => bulkCandidates.filter(item => {
+        if (bulkOrphanOnly && !item.isOrphan) return false;
+        if (!bulkQuery) return true;
+        return item.book.name.toLocaleLowerCase().includes(bulkQuery)
+            || item.sourceLabel.toLocaleLowerCase().includes(bulkQuery);
+    }), [bulkCandidates, bulkOrphanOnly, bulkQuery]);
+
+    const selectedBulkBooks = useMemo(
+        () => bulkCandidates.filter(item => bulkSelectedIds.has(item.book.id)).map(item => item.book),
+        [bulkCandidates, bulkSelectedIds],
+    );
+    const allVisibleBulkSelected = visibleBulkCandidates.length > 0
+        && visibleBulkCandidates.every(item => bulkSelectedIds.has(item.book.id));
+
+    const toggleBulkSelectBook = (id: string) => {
+        setBulkSelectedIds(previous => {
+            const next = new Set(previous);
+            if (next.has(id)) next.delete(id);
+            else next.add(id);
+            return next;
+        });
+    };
+
+    const toggleSelectAllVisibleBulk = () => {
+        setBulkSelectedIds(previous => {
+            const next = new Set(previous);
+            if (allVisibleBulkSelected) {
+                for (const item of visibleBulkCandidates) next.delete(item.book.id);
+            } else {
+                for (const item of visibleBulkCandidates) next.add(item.book.id);
+            }
+            return next;
+        });
+    };
+
     return <section className="ttm-asset-workspace">
         <div className="ttm-worldbook-nav">
             <div className="ttm-worldbook-tabs" role="tablist" aria-label="世界书功能视图">
                 <button
                     type="button"
                     role="tab"
-                    aria-selected={activeTab === 'entries'}
-                    className={`ttm-chip-btn${activeTab === 'entries' ? ' is-active' : ''}`}
+                    aria-selected={!bulkDeleteMode && activeTab === 'entries'}
+                    className={`ttm-chip-btn${!bulkDeleteMode && activeTab === 'entries' ? ' is-active' : ''}`}
                     onClick={() => switchTab('entries')}
                 >
                     词条开关
@@ -371,8 +477,8 @@ export function WorkspaceWorldbookPanel({
                 <button
                     type="button"
                     role="tab"
-                    aria-selected={activeTab === 'bindings'}
-                    className={`ttm-chip-btn${activeTab === 'bindings' ? ' is-active' : ''}`}
+                    aria-selected={!bulkDeleteMode && activeTab === 'bindings'}
+                    className={`ttm-chip-btn${!bulkDeleteMode && activeTab === 'bindings' ? ' is-active' : ''}`}
                     onClick={() => switchTab('bindings')}
                 >
                     绑定管理（{activeLorebooks.length}）
@@ -380,25 +486,135 @@ export function WorkspaceWorldbookPanel({
                 <button
                     type="button"
                     role="tab"
-                    aria-selected={activeTab === 'activation'}
-                    className={`ttm-chip-btn${activeTab === 'activation' ? ' is-active' : ''}`}
+                    aria-selected={!bulkDeleteMode && activeTab === 'activation'}
+                    className={`ttm-chip-btn${!bulkDeleteMode && activeTab === 'activation' ? ' is-active' : ''}`}
                     onClick={() => switchTab('activation')}
                 >
                     本轮激活
                 </button>
             </div>
-            <button
-                type="button"
-                className="ttm-mini-btn ttm-worldbook-import-btn"
-                disabled={importing || disabled}
-                onClick={() => void onImportWorldbook()}
-            >
-                <Icon name="upload" width={14} height={14} />
-                <span>{importing ? '导入中…' : '导入'}</span>
-            </button>
+            <div className="ttm-worldbook-nav-actions">
+                {books.length > 0 && (
+                    <button
+                        type="button"
+                        className={`ttm-mini-btn ttm-worldbook-bulk-btn${bulkDeleteMode ? ' is-active' : ''}`}
+                        aria-pressed={bulkDeleteMode}
+                        disabled={disabled}
+                        onClick={toggleBulkDeleteMode}
+                    >
+                        <Icon name="trash" width={14} height={14} />
+                        <span>{bulkDeleteMode ? '退出多选' : '多选删除'}</span>
+                    </button>
+                )}
+                <button
+                    type="button"
+                    className="ttm-mini-btn ttm-worldbook-import-btn"
+                    disabled={importing || disabled}
+                    onClick={() => void onImportWorldbook()}
+                >
+                    <Icon name="upload" width={14} height={14} />
+                    <span>{importing ? '导入中…' : '导入'}</span>
+                </button>
+            </div>
         </div>
 
-        {activeTab === 'entries' && (
+        {bulkDeleteMode && (
+            <div className="ttm-worldbook-delete-page">
+                <div className="ttm-worldbook-delete-body">
+                    <div className="ttm-worldbook-bindings-summary">
+                        <strong>多选删除世界书（共 {books.length} 本）</strong>
+                        <small>{orphanCount > 0 ? `未绑定 ${orphanCount} 本 · 删角色卡后遗留的世界书会标记为未绑定` : '勾选要清理的世界书后点击下方删除'}</small>
+                    </div>
+                    <div className="ttm-binding-search-row">
+                        <input
+                            type="search"
+                            className="ttm-text-input"
+                            aria-label="筛选要删除的世界书"
+                            placeholder="搜索世界书名称或来源…"
+                            value={bulkSearch}
+                            onChange={event => setBulkSearch(event.target.value)}
+                        />
+                        <button
+                            type="button"
+                            className={`ttm-mini-btn${bulkOrphanOnly ? ' is-active' : ''}`}
+                            aria-pressed={bulkOrphanOnly}
+                            onClick={() => setBulkOrphanOnly(value => !value)}
+                        >
+                            仅看未绑定（{orphanCount}）
+                        </button>
+                    </div>
+                    <div className="ttm-worldbook-bulk-tools">
+                        <button
+                            type="button"
+                            className="ttm-mini-btn"
+                            disabled={!visibleBulkCandidates.length}
+                            onClick={toggleSelectAllVisibleBulk}
+                        >
+                            {allVisibleBulkSelected ? `取消全选当前（${visibleBulkCandidates.length}）` : `全选当前（${visibleBulkCandidates.length}）`}
+                        </button>
+                        {selectedBulkBooks.length > 0 && (
+                            <button
+                                type="button"
+                                className="ttm-mini-btn"
+                                onClick={() => setBulkSelectedIds(new Set())}
+                            >
+                                清空已选
+                            </button>
+                        )}
+                    </div>
+                    {visibleBulkCandidates.length > 0 ? (
+                        <div className="ttm-binding-list" role="group" aria-label="多选待删除世界书">
+                            {visibleBulkCandidates.map(item => {
+                                const checked = bulkSelectedIds.has(item.book.id);
+                                return (
+                                    <div key={item.book.id} className={`ttm-binding-row ttm-worldbook-delete-row${checked ? ' is-selected-danger' : ''}`}>
+                                        <label className="ttm-binding-row-check">
+                                            <input
+                                                type="checkbox"
+                                                checked={checked}
+                                                disabled={disabled}
+                                                onChange={() => toggleBulkSelectBook(item.book.id)}
+                                            />
+                                            <span className="ttm-binding-row-name">{item.book.name}</span>
+                                            <span className="ttm-binding-row-meta">
+                                                {item.isActive && <small className="ttm-binding-badge is-accent">当前生效</small>}
+                                                {item.isGlobal && <small className="ttm-binding-badge">通用</small>}
+                                                {item.ownerName && <small className="ttm-binding-badge">{item.sourceLabel}</small>}
+                                                {!item.ownerName && !item.isOrphan && !item.isActive && !item.isGlobal && <small className="ttm-binding-badge">已绑定</small>}
+                                                {item.isOrphan && <small className="ttm-binding-badge">未绑定</small>}
+                                                <span>{item.book.entries.length} 条</span>
+                                            </span>
+                                        </label>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    ) : (
+                        <p className="ttm-binding-empty">{bulkOrphanOnly ? '当前没有未绑定的孤立世界书。' : '没有匹配的世界书。'}</p>
+                    )}
+                </div>
+                <div className="ttm-worldbook-bulk-bar" role="group" aria-label="批量删除操作">
+                    <span role="status">已选 {selectedBulkBooks.length} 本</span>
+                    <button type="button" className="ttm-mini-btn" onClick={toggleBulkDeleteMode}>退出多选</button>
+                    <button
+                        type="button"
+                        className="ttm-mini-btn ttm-worldbook-bulk-delete-confirm"
+                        aria-haspopup="dialog"
+                        disabled={disabled || !selectedBulkBooks.length}
+                        onClick={event => onConfirmDelete({
+                            kind: 'worldbooks',
+                            books: selectedBulkBooks.map(book => ({ id: book.id, name: book.name })),
+                            anchor: event.currentTarget,
+                        })}
+                    >
+                        <Icon name="trash" width={14} height={14} />
+                        <span>删除所选</span>
+                    </button>
+                </div>
+            </div>
+        )}
+
+        {!bulkDeleteMode && activeTab === 'entries' && (
             <WorldbookEntriesPanel books={books}
                 bookId={selectedBookId}
                 onBookIdChange={setSelectedBookId}
@@ -417,7 +633,7 @@ export function WorkspaceWorldbookPanel({
                 }} />
         )}
 
-        {activeTab === 'bindings' && (
+        {!bulkDeleteMode && activeTab === 'bindings' && (
             <div className="ttm-worldbook-bindings-page">
                 <div className="ttm-worldbook-bindings-summary">
                     <strong>当前已生效世界书（{activeLorebooks.length}）</strong>
@@ -627,7 +843,7 @@ export function WorkspaceWorldbookPanel({
             </div>
         )}
 
-        {activeTab === 'activation' && (
+        {!bulkDeleteMode && activeTab === 'activation' && (
             <div className="ttm-worldbook-activation-page">
                 {promptInfo ? (
                     promptInfo.activatedLorebookEntries.length > 0 ? (

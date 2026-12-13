@@ -6,6 +6,7 @@ use crate::storage::KvState;
 use rusqlite::{Connection, OptionalExtension};
 
 const PACKET_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_INCOMING_QUEUE: usize = 8;
 
 #[derive(Default)]
 pub struct LanHost {
@@ -44,7 +45,9 @@ pub async fn tipsy_lan_control(action: String, payload: Value, kv: State<'_, KvS
             } else { return Err("同步包已不存在".into()); };
             *reading = Some((id.to_owned(), packet));
         }
-        return incoming_page(&reading.as_ref().unwrap().1, &payload);
+        let page = incoming_page(&reading.as_ref().unwrap().1, &payload)?;
+        if page["next"] == page["total"] { reading.take(); }
+        return Ok(page);
     }
     let publication = if action == "publish-part" {
         let mut pending = host.publication.lock().map_err(|e| e.to_string())?;
@@ -84,11 +87,7 @@ pub async fn tipsy_lan_control(action: String, payload: Value, kv: State<'_, KvS
                                 (&Method::Get, "/hello") => Ok((200, json!({"deviceId":state["deviceId"],"name":state["name"],"protocol":2,"packetId":state["outgoing"]["iv"]}))),
                                 (&Method::Post, "/exchange") => {
                                     let packet: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-                                    if state["lastIncomingIv"] != packet["iv"] {
-                                        if !state["queue"].is_array() { state["queue"] = json!([]); }
-                                        let incoming_id = packet["iv"].clone();
-                                        state["lastIncomingIv"] = incoming_id.clone();
-                                        state["queue"].as_array_mut().unwrap().push(json!({"id":incoming_id,"packet":packet}));
+                                    if enqueue_incoming(&mut state, packet) {
                                         save(&db, &state)?;
                                     }
                                     Ok((200, json!({"packet":state["outgoing"]})))
@@ -143,6 +142,23 @@ pub async fn tipsy_lan_control(action: String, payload: Value, kv: State<'_, KvS
     data["addresses"] = json!(addresses());
     data["nearby"] = json!(host.discovery.lock().map_err(|e| e.to_string())?.as_ref().map(|d| d.list()).unwrap_or_default());
     Ok(public_status(data))
+}
+
+fn enqueue_incoming(state: &mut Value, packet: Value) -> bool {
+    let Some(iv) = packet["iv"].as_str().filter(|text| !text.is_empty()).map(str::to_owned) else { return false; };
+    if state["lastIncomingIv"].as_str() == Some(iv.as_str()) { return false; }
+    let incoming_id = json!(iv);
+    if !state["queue"].is_array() { state["queue"] = json!([]); }
+    let queue = state["queue"].as_array_mut().unwrap();
+    queue.retain(|item| item["id"] != incoming_id);
+    queue.push(json!({"id": incoming_id.clone(), "packet": packet}));
+    if queue.len() > MAX_INCOMING_QUEUE {
+        let excess = queue.len() - MAX_INCOMING_QUEUE;
+        queue.drain(0..excess);
+        if let Some(obj) = state.as_object_mut() { obj.remove("incoming"); }
+    }
+    state["lastIncomingIv"] = incoming_id;
+    true
 }
 
 fn incoming_items(state: &Value) -> impl Iterator<Item = &Value> {
@@ -214,5 +230,17 @@ mod tests {
         let packet = receive_publication(&mut pending, &json!({"iv":"new","chunk":"def","offset":3,"done":true})).unwrap();
         assert_eq!(packet, Some(json!({"iv":"new","ciphertext":"abcdef"})));
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn incoming_queue_caps_size_and_deduplicates_packets() {
+        let mut state = json!({"incoming":{"id":"legacy","packet":{"iv":"legacy","ciphertext":"x"}}});
+        for index in 0..12 {
+            assert!(enqueue_incoming(&mut state, json!({"iv": format!("iv-{index}"), "ciphertext": "abc"})));
+        }
+        assert!(!enqueue_incoming(&mut state, json!({"iv": "iv-11", "ciphertext": "abc"})));
+        let ids: Vec<&str> = state["queue"].as_array().unwrap().iter().filter_map(|item| item["id"].as_str()).collect();
+        assert_eq!(ids, vec!["iv-4", "iv-5", "iv-6", "iv-7", "iv-8", "iv-9", "iv-10", "iv-11"]);
+        assert!(state.get("incoming").is_none());
     }
 }

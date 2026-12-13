@@ -29,7 +29,7 @@ import { lanSyncStore, beginWorldbookEditing, finishWorldbookEditing } from '../
 import { WorldbookSyncReview } from './WorldbookSyncReview';
 import { schemaRegistryStore } from '../registry/schema-registry';
 import { ModelNameInput } from '../registry/ModelNameInput';
-import { compatibilityOrigin, isNativeRuntime } from '../core/native-runtime';
+import { compatibilityOrigin, isNativeRuntime, setImmersiveStatusBar } from '../core/native-runtime';
 import { checkAppUpdate } from '../core/app-update';
 import { pickNativeAsset, pickNativeWorldbook } from '../core/platform-files';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
@@ -315,6 +315,11 @@ export function AdaptiveWorkspaceApp() {
     const canPlay = isFree ? workspaceReady : readyStory === state.activeChatId && compatibilityStoryReady(state.activeChatId);
     const hasChat = isFree || hasStory;
     const showingHome = homeOpen || !hasChat;
+    const mobileImmersiveReading = compactLayout && reading && !showingHome && mobileTab === 'chat';
+    useEffect(() => {
+        void setImmersiveStatusBar(mobileImmersiveReading);
+        return () => { if (mobileImmersiveReading) void setImmersiveStatusBar(false); };
+    }, [mobileImmersiveReading]);
     const showingNightEmpty = !compactLayout && nightShelf && !isFree;
     const showNightShelf = compactLayout ? mobileTab === 'free' : nightShelf;
     const visibleChatId = showingHome || showingNightEmpty ? null : state.activeChatId || null;
@@ -528,7 +533,7 @@ export function AdaptiveWorkspaceApp() {
     </>;
     // Same components the library popovers use, mounted as inspector pages.
     const presetPanel = <WorkspacePresetPanel state={state} assetMenu={assetMenu} openAssetMenu={openAssetMenu} activePreset={activePreset} importing={importing} onImport={() => chooseAssetFile(true)} />;
-    const worldbookPanel = <WorkspaceWorldbookPanel state={state} assetMenu={assetMenu} openAssetMenu={openAssetMenu} activeLorebooks={activeLorebooks} lorebookHitsOpen={lorebookHitsOpen} setLorebookHitsOpen={setLorebookHitsOpen} importing={importing} onImportWorldbook={chooseWorldbookFile} />;
+    const worldbookPanel = <WorkspaceWorldbookPanel state={state} assetMenu={assetMenu} openAssetMenu={openAssetMenu} activeLorebooks={activeLorebooks} lorebookHitsOpen={lorebookHitsOpen} setLorebookHitsOpen={setLorebookHitsOpen} importing={importing} onImportWorldbook={chooseWorldbookFile} onConfirmDelete={setDeleteAsset} />;
 
     // Keep workspace actions unavailable until persisted state has loaded.
     if (!workspaceReady) return <WorkspaceLoading skin={skin} appName={appName} initializationError={initializationError} onRetry={() => {
@@ -821,7 +826,7 @@ export function AdaptiveWorkspaceApp() {
                         setDeleteSelection(new Set([assetMenu.id]));
                     } },
             ]} />}
-            {deleteAsset && <DeleteAssetDialog key={deleteAsset.kind === 'characters' ? 'characters' : `${deleteAsset.kind}:${deleteAsset.id}`} target={deleteAsset}
+            {deleteAsset && <DeleteAssetDialog key={deleteAsset.kind === 'characters' || deleteAsset.kind === 'worldbooks' ? deleteAsset.kind : `${deleteAsset.kind}:${deleteAsset.id}`} target={deleteAsset}
                 onClose={() => { setDeleteAsset(null); requestAnimationFrame(() => { if (deleteAsset.anchor.isConnected) deleteAsset.anchor.focus({ preventScroll: true }); }); }}
                 onDeleted={() => { setDeleteAsset(null); if (deleteAsset.kind === 'characters') setDeleteSelection(null); }} />}
             {galleryDialog && <AnchoredDialog compact title="本地图库" anchor={galleryDialog.anchor} onClose={() => setGalleryDialog(null)}><StoryGalleryPanel key={galleryDialog.id} storyId={galleryDialog.id} name={galleryDialog.name} onChanged={bound => { if (galleryDialog.id === activeCharacter.id) setGalleryStoryId(bound ? galleryDialog.id : ''); }} /></AnchoredDialog>}
@@ -842,7 +847,7 @@ export function AdaptiveWorkspaceApp() {
             }}>
                 {assetDialog.kind === 'presets'
                     ? <WorkspacePresetPanel state={state} assetMenu={assetMenu} openAssetMenu={openAssetMenu} activePreset={activePreset} importing={importing} onImport={() => chooseAssetFile(true)} />
-                    : <WorkspaceWorldbookPanel state={state} assetMenu={assetMenu} openAssetMenu={openAssetMenu} activeLorebooks={activeLorebooks} lorebookHitsOpen={lorebookHitsOpen} setLorebookHitsOpen={setLorebookHitsOpen} importing={importing} onImportWorldbook={chooseWorldbookFile} />}
+                    : <WorkspaceWorldbookPanel state={state} assetMenu={assetMenu} openAssetMenu={openAssetMenu} activeLorebooks={activeLorebooks} lorebookHitsOpen={lorebookHitsOpen} setLorebookHitsOpen={setLorebookHitsOpen} importing={importing} onImportWorldbook={chooseWorldbookFile} onConfirmDelete={setDeleteAsset} />}
             </AnchoredDialog>}
             {guide === 'tour' && <OnboardingTour hasStory={hasStory} hasCards={state.characters.length > 0} onNavigate={navigateGuide} onFinish={() => setGuide(null)} />}
             <div className="ttm-mobile-nav-shell" aria-hidden={reading && !showingHome && mobileTab === 'chat'} {...(reading && !showingHome && mobileTab === 'chat' ? { inert: '' } : {})}>

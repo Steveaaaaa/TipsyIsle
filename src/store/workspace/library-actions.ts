@@ -442,11 +442,26 @@ export function removeLibraryWorldbook(id: string): void {
     workspaceStore.setState(draft => { removeWorldbookFromWorkspace(draft, id); });
 }
 
-export async function deleteWorkspaceWorldbook(id: string): Promise<void> {
+export async function deleteWorkspaceWorldbooks(ids: readonly string[]): Promise<number> {
     const state = workspaceStore.getState();
     if (state.isGenerating || state.helperGenerationCount) throw new Error('请等待生成结束后删除世界书');
-    removeLibraryWorldbook(id);
-    await persistWorkspaceNow(); worldbooksChanged();
+    const unique = [...new Set(ids.filter(Boolean))];
+    if (!unique.length) return 0;
+    let removed = 0;
+    workspaceStore.setState(draft => {
+        for (const id of unique) {
+            if (removeWorldbookFromWorkspace(draft, id)) removed++;
+        }
+    });
+    if (removed > 0) {
+        await persistWorkspaceNow();
+        worldbooksChanged();
+    }
+    return removed;
+}
+
+export async function deleteWorkspaceWorldbook(id: string): Promise<void> {
+    await deleteWorkspaceWorldbooks([id]);
 }
 
 export function getCharacterDeletionBooks(characterIds: readonly string[]) {

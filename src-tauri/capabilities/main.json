@@ -37,6 +37,7 @@
     "allow-tipsy-lan-control",
     "allow-tipsy-local-network-permission",
     "allow-tipsy-generation-control",
+    "allow-tipsy-set-immersive-status-bar",
     "allow-tipsy-stream-start",
     "allow-tipsy-stream-read",
     "allow-tipsy-stream-close",

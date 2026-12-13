@@ -1,5 +1,5 @@
 import type { CompletionRequestMessage } from '../core/platform-bridge';
-import type { TokenizerSelection } from './token-counter';
+import { estimateTokenCount, type TokenizerSelection } from './token-counter';
 
 export const defaultConnectionLimit = 200_000;
 export function connectionLimit(value: unknown): number {
@@ -20,18 +20,23 @@ export interface ContextBudget {
 
 export const contextMargin = (limit: number) => Math.ceil(limit * 0.05);
 type Count = (text: string) => number;
-const encoder = new TextEncoder();
-const byteCount: Count = text => encoder.encode(text).byteLength;
-function usesByteBudget(model: string | undefined, selection: TokenizerSelection | undefined) {
-    return selection === 'estimate' || ((!selection || selection === 'auto') && !/^(?:gpt-(?:3\.5|4(?:o|\.\d+)?|5|6)|o[1-9])(?:-|\.|$)/i.test(model ?? ''));
+const CROSS_TOKENIZER_SAFETY_FACTOR = 1.15;
+const guardedEstimate: Count = text => Math.ceil(estimateTokenCount(text) * CROSS_TOKENIZER_SAFETY_FACTOR);
+function isExactOpenAiModel(model: string | undefined) {
+    return /^(?:gpt-(?:3\.5|4(?:o|\.\d+)?|5|6)|o[1-9])(?:-|\.|$)/i.test(model ?? '');
+}
+function needsSafetyMultiplier(model: string | undefined, selection: TokenizerSelection | undefined) {
+    return selection === 'estimate' || ((!selection || selection === 'auto') && !isExactOpenAiModel(model));
 }
 export function guardCounter(model: string | undefined, selection: TokenizerSelection | undefined, count: Count): Count {
-    return usesByteBudget(model, selection) ? byteCount : count;
+    if (selection === 'estimate') return guardedEstimate;
+    return needsSafetyMultiplier(model, selection) ? text => Math.ceil(count(text) * CROSS_TOKENIZER_SAFETY_FACTOR) : count;
 }
 export async function prepareGuardCounter(model: string | undefined, selection?: TokenizerSelection): Promise<Count> {
-    if (usesByteBudget(model, selection)) return byteCount;
+    if (selection === 'estimate') return guardedEstimate;
     const { prepareTokenCounter } = await import('./token-counter');
-    return prepareTokenCounter(model, selection);
+    const count = await prepareTokenCounter(model, selection);
+    return guardCounter(model, selection, count);
 }
 export function messageCost(message: CompletionRequestMessage, count: Count) {
     const imageCost = 16384;

@@ -51,13 +51,23 @@ export async function requestPeer<T>(peer: Pick<SyncPeer, 'address' | 'secret'>,
         : await fetch('/api/tipsy-isle/lan-request', { method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ address: peer.address, secret: token, route, packet }), signal });
         const result = await response.json();
-        if (!response.ok) throw new Error(result.error ?? `局域网请求失败（HTTP ${response.status}）`);
+        if (!response.ok) {
+            const err = new Error(result.error ?? `局域网请求失败（HTTP ${response.status}）`);
+            err.name = `Http${response.status}Error`;
+            throw err;
+        }
         return result;
     } catch (error) {
-        if (signal.aborted) throw new Error(peerTimeoutMessage(route), { cause: error });
+        if (signal.aborted) {
+            const err = new Error(peerTimeoutMessage(route), { cause: error });
+            err.name = 'TimeoutError';
+            throw err;
+        }
         const message = error instanceof Error ? error.message : String(error);
         if (/failed to fetch|fetch failed|networkerror|error sending request for url/i.test(message)) {
-            throw new Error(`局域网${route === 'hello' ? '握手' : '传输'}未完成。请确认对端已开启互通，两端处于同一局域网，并允许微醺屿通过防火墙。`, { cause: error });
+            const err = new Error(`局域网${route === 'hello' ? '握手' : '传输'}未完成。请确认对端已开启互通，两端处于同一局域网，并允许微醺屿通过防火墙。`, { cause: error });
+            err.name = 'NetworkError';
+            throw err;
         }
         throw error;
     }

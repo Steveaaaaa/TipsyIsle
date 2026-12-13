@@ -17,6 +17,18 @@ export async function requireLocalNetwork(request = false): Promise<void> {
     if (!granted) throw new Error('未授权局域网访问。可在系统设置 → 微醺屿 → 权限中允许局域网访问，然后重试。');
 }
 
+let lastImmersiveStatusBar: boolean | undefined;
+export async function setImmersiveStatusBar(hidden: boolean): Promise<void> {
+    if (!isNativeRuntime() || !/Android/i.test(navigator.userAgent)) return;
+    if (lastImmersiveStatusBar === hidden) return;
+    lastImmersiveStatusBar = hidden;
+    try {
+        await window.__TAURI_INTERNALS__!.invoke('tipsy_set_immersive_status_bar', { hidden });
+    } catch {
+        lastImmersiveStatusBar = undefined;
+    }
+}
+
 export function isLocalNetworkAddress(input: string): boolean {
     let host: string;
     try { host = new URL(input).hostname.toLowerCase().replace(/\.$/, ''); }

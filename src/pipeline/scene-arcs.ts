@@ -21,17 +21,22 @@ export function sceneRevision(nodes: ChatMessageNode[]) {
     return contentHash(JSON.stringify(nodes.map(node => [node.floor, node.id, swipeId(node), node.role, node.speakerName, node.content]))).toString(36);
 }
 
-export function validArcs(branchId: string, nodes: ChatMessageNode[], retired = new Set<string>()) {
+export function validArcs(branchIds: string | readonly string[], nodes: ChatMessageNode[], retired = new Set<string>()) {
+    const allowed = typeof branchIds === 'string' ? [branchIds] : branchIds;
+    const rank = new Map(allowed.map((id, index) => [id, index]));
     const arcs: SceneArc[] = [];
     let start = 0;
     for (const [index, node] of nodes.entries()) {
-        const candidates = node.sceneArcs?.filter(arc => !retired.has(arc.id) && arc.frozen && arc.branchId === branchId && arc.previousId === (arcs.at(-1)?.id ?? null)
+        const candidates = node.sceneArcs?.filter(arc => !retired.has(arc.id) && arc.frozen && rank.has(arc.branchId) && arc.previousId === (arcs.at(-1)?.id ?? null)
             && arc.time.fromFloor === nodes[start].floor + 1 && arc.time.toFloor === node.floor + 1
             && arc.time.upToMessageId === node.id && arc.time.swipeId === swipeId(node));
         if (!candidates?.length) continue;
         const revision = sceneRevision(nodes.slice(start, index + 1));
-        const valid = candidates.find(arc => arc.revision === revision);
-        if (valid) { arcs.push(valid); start = index + 1; }
+        const matching = candidates.filter(arc => arc.revision === revision);
+        if (!matching.length) continue;
+        matching.sort((left, right) => rank.get(left.branchId)! - rank.get(right.branchId)!);
+        arcs.push(matching[0]);
+        start = index + 1;
     }
     return arcs;
 }
@@ -69,5 +74,5 @@ export function freezeScene(raw: unknown, nodes: ChatMessageNode[], branchId: st
     if (new Set(quotes.map(item => item.quote)).size !== quotes.length) return fail();
     return { id: crypto.randomUUID(), branchId, previousId, frozen: true, createdAt: Date.now(), revision: sceneRevision(covered),
         time: { storyTime: text(scene.storyTime, 120), fromFloor: nodes[0].floor + 1, toFloor: last.floor + 1, upToMessageId: last.id, swipeId: swipeId(last) },
-        location: text(scene.location, 120), participants: scene.participants.map(name => text(name, 80)), summary: text(scene.summary, 300), verbatimQuotes: quotes };
+        location: text(scene.location, 120), participants: scene.participants.map(name => text(name, 80)), summary: text(scene.summary, 500), verbatimQuotes: quotes };
 }

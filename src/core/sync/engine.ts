@@ -10,7 +10,7 @@ import { APPEARANCE_SNAPSHOT, appearanceStore, decodeAppearance, isAppearanceLib
 import { listChatArchives, loadChatArchive, summarizeChat, type ArchivedChat } from '../../store/chat-archives';
 import { enqueuePersistentOperation, persistStateTransaction, registeredSnapshots } from '../../store/persistence';
 import { lanControl, publishLanPacket, readLanPacket, requestPeer } from './transport';
-import { diagnosticErrorKind, diagnosticOperation, recordDiagnostic } from '../diagnostics';
+import { diagnosticErrorKind, diagnosticLabel, diagnosticOperation, recordDiagnostic } from '../diagnostics';
 import { requireLocalNetwork } from '../native-runtime';
 import { SYNC_KEY, copySyncState, revise, mergeRevisions, materializeValue, canonical, sameAuthorStory, sameRevisionValue, authToken, type SyncState, type SyncPacket, type SyncOptions, type LanStatus, type SealedPacket } from './protocol';
 import { carryNativePluginState } from './story-merge';
@@ -24,7 +24,7 @@ import { emptyStory } from '../empty-workspace';
 import { retireBuiltinWorldbooks } from './retired-worldbook';
 import { removeRetiredBuiltinWorldbooks } from '../builtin-worldbook';
 import type { SyncRevision } from './protocol';
-import { sealPacket, unsealPacket } from './packet-client';
+import { disposePacketWorker, sealPacket, unsealPacket } from './packet-client';
 import { beginSyncAssetEdit, canResumeRemoteStory, syncAssetsEditing, syncIsQuiet, syncRuntimeReady, waitForSyncQuiet } from './activity';
 import { compatibilityComposer } from '../../compatibility/composer-bridge';
 import { worldbookDifference } from './worldbook-diff';
@@ -47,8 +47,13 @@ let finishWorldbookEdit: (() => void) | undefined;
 let manualSyncRequested = false;
 const IDLE_SYNC_MS = 120000;
 const CHANGE_DELAY_MS = 8000;
+const MAX_RETRY_BACKOFF_MS = 300000;
+const MAX_INCOMING_ATTEMPTS = 3;
 let changeTimer: ReturnType<typeof setTimeout> | undefined;
 let peerWasNearby = false;
+let consecutiveFailures = 0;
+let retryAfter = 0;
+const incomingFailures = new Map<string, number>();
 let outgoingCache: { signature: string; packet: SealedPacket } | undefined;
 let publishedIv: string | undefined;
 let sentIv: string | undefined;
@@ -61,6 +66,15 @@ let references: Record<string, any> = {};
 const revisionCandidate = () => copySyncState(state);
 const replicaImmer = new Immer({ autoFreeze: false });
 class SyncApplyDeferred extends Error {}
+function resetRetryBackoff() {
+    consecutiveFailures = 0;
+    retryAfter = 0;
+}
+function isPermanentPacketFailure(error: unknown): boolean {
+    if (error instanceof Error && ['OperationError', 'SyntaxError', 'InvalidCharacterError'].includes(error.name)) return true;
+    const message = error instanceof Error ? error.message : String(error);
+    return /版本不一致|未配对设备|同步剧情数据不完整|同步包格式无效|同步包已不存在|atob|JSON/i.test(message);
+}
 function scheduleChangedSync() {
     if (!state?.enabled || !state.options.automatic || syncAssetsEditing() || busy()) return;
     clearTimeout(changeTimer);
@@ -525,10 +539,10 @@ export function initializeLanSync(): Promise<void> {
             recordDiagnostic('同步', '恢复互通服务', '失败', { code: diagnosticErrorKind(error) });
             lanSyncStore.setState({ error: String(error) });
         }
-        const tick = () => { if (state.enabled && syncIsQuiet()) void cycle(false); };
+        const tick = () => { if (state.enabled && syncIsQuiet() && Date.now() >= retryAfter) void cycle(false); };
         setInterval(tick, 15000);
-        document.addEventListener('visibilitychange', () => { nextConnection = 0; tick(); });
-        window.addEventListener('online', () => { nextConnection = 0; tick(); });
+        document.addEventListener('visibilitychange', () => { nextConnection = 0; resetRetryBackoff(); tick(); });
+        window.addEventListener('online', () => { nextConnection = 0; resetRetryBackoff(); tick(); });
         window.addEventListener('tipsy-sync-runtime-ready', tick);
         window.addEventListener('tipsy-sync-edits-finished', scheduleChangedSync);
         window.addEventListener('tipsy-gallery-changed', () => { if (!applying && state.options.galleries) scheduleChangedSync(); });
@@ -564,10 +578,12 @@ export async function startHosting() {
     state.enabled = true;
     try { await openListener(); } catch (error) { state.enabled = enabled; throw error; }
     nextConnection = 0;
+    resetRetryBackoff();
     void cycle(false);
 }
 export async function stopHosting() {
     await waitCycle(); host = await lanControl('stop'); state.enabled = false;
+    resetRetryBackoff(); incomingFailures.clear(); disposePacketWorker();
     await saveState(); lanSyncStore.setState({ online: false, error: '' }); publishView('已暂停互通，配对关系保留');
 }
 export async function pairDevice(address: string, secret: string, expectedId?: string) {
@@ -586,6 +602,7 @@ export async function pairDevice(address: string, secret: string, expectedId?: s
         stage = '保存配对并开启本机监听';
         state.peer = { ...peer, id: info.deviceId, name: info.name }; state.remoteHeads = {}; state.remoteOptions = undefined;
         state.hostingSecret = peer.secret; state.enabled = true;
+        resetRetryBackoff(); incomingFailures.clear(); outgoingCache = undefined;
         await saveState(); await openListener();
         report('成功', { stage });
     } catch (error) { report('失败', { stage, code: diagnosticErrorKind(error) }); throw error; }
@@ -596,6 +613,7 @@ export async function forgetPeer() {
     delete state.peer; delete state.remoteOptions; state.remoteHeads = {}; state.inbox = []; state.lastSync = undefined;
     state.hostingSecret = newSecret();
     sentIv = undefined; receivedIv = undefined; publishedIv = undefined; peerWasNearby = false;
+    resetRetryBackoff(); incomingFailures.clear(); outgoingCache = undefined; disposePacketWorker();
     await lanControl('revoke', { secret: state.hostingSecret, token: await authToken(state.hostingSecret) });
     await saveState(); lanSyncStore.setState({ online: false }); publishView('已忘记设备，下次连接需要重新配对');
 }
@@ -627,23 +645,46 @@ function cycle(force: boolean): Promise<void> {
             host = await lanControl('status');
             if (busy() || !syncRuntimeReady() || syncAssetsEditing() || !force && !syncIsQuiet()) return;
             const nearby = host.nearby?.find(item => item.deviceId === state.peer?.id);
-            if (nearby && !peerWasNearby) nextConnection = 0;
+            if (nearby && !peerWasNearby) { nextConnection = 0; resetRetryBackoff(); }
             peerWasNearby = !!nearby;
             if (nearby && state.peer && state.peer.address !== nearby.address) { state.peer.address = nearby.address; await saveState(); }
             if (!nearby && state.peer) lanSyncStore.setState({ online: false });
             stage = '读取并接收积压同步包';
             const queued = host.incomingIds?.map(id => ({ id, packet: undefined })) ?? [...(host.queue ?? []), ...(host.incoming ? [host.incoming] : [])];
+            const activeQueuedIds = new Set(queued.map(item => item.id));
+            for (const id of incomingFailures.keys()) if (!activeQueuedIds.has(id)) incomingFailures.delete(id);
+            let deferredQueueError: unknown;
             for (const item of queued) {
                 if (busy() || !syncRuntimeReady() || syncAssetsEditing() || !force && !syncIsQuiet()) return;
-                const remote = await unsealPacket(item.packet ?? await readLanPacket(item.id), state.hostingSecret!);
-                await receive(remote); await lanControl('ack', { id: item.id });
+                try {
+                    const remote = await unsealPacket(item.packet ?? await readLanPacket(item.id), state.hostingSecret!);
+                    await receive(remote); await lanControl('ack', { id: item.id });
+                    incomingFailures.delete(item.id);
+                } catch (itemError) {
+                    const attempts = (incomingFailures.get(item.id) ?? 0) + 1;
+                    incomingFailures.set(item.id, attempts);
+                    const detail = diagnosticLabel(itemError instanceof Error ? itemError.message : String(itemError));
+                    if (isPermanentPacketFailure(itemError) || attempts >= MAX_INCOMING_ATTEMPTS) {
+                        recordDiagnostic('同步', '丢弃损坏或过期的积压同步包', '跳过', {
+                            stage,
+                            code: diagnosticErrorKind(itemError),
+                            detail: `积压包已重试 ${attempts} 次并移出队列：${detail}`,
+                        });
+                        await lanControl('ack', { id: item.id }).catch(() => {});
+                        incomingFailures.delete(item.id);
+                        continue;
+                    }
+                    deferredQueueError = itemError;
+                    break;
+                }
             }
+            if (deferredQueueError) throw deferredQueueError;
             stage = '应用同步内容';
             if (!busy()) { await capturePending(); await applyInbox(false, undefined, force); }
             if (busy() || !syncRuntimeReady() || syncAssetsEditing() || !force && !syncIsQuiet()) return;
             stage = '准备待发送同步包';
             await publishPacket();
-            if (!state.peer?.address || !force && (!state.options.automatic || Date.now() < nextConnection)) { publishView(); return; }
+            if (!state.peer?.address || !force && (!state.options.automatic || Date.now() < nextConnection)) { resetRetryBackoff(); publishView(); return; }
             nextConnection = Date.now() + IDLE_SYNC_MS;
             lanSyncStore.setState({ busy: true, error: '', message: '正在连接已配对设备…' });
             if (!busy() && state.options.galleries) {
@@ -656,6 +697,7 @@ function cycle(force: boolean): Promise<void> {
                 stage = '检查对端状态';
                 const info = await requestPeer<{ deviceId: string; packetId?: string | null }>(state.peer, 'hello');
                 if (info.deviceId !== state.peer.id) throw new Error('发现的地址不属于已配对设备');
+                resetRetryBackoff();
                 lanSyncStore.setState({ online: true, error: '' });
                 if (info.packetId !== undefined && (!info.packetId || info.packetId === receivedIv)) {
                     publishView(state.inbox?.length ? '远端剧情已暂存；换回本端或点击“立即同步”时接续' : '连接正常，暂无新内容'); return;
@@ -665,6 +707,7 @@ function cycle(force: boolean): Promise<void> {
             const result = await requestPeer<{ packet: SealedPacket | null }>(state.peer, 'exchange', outgoing);
             stage = '接收并应用对端更新';
             sentIv = outgoing.iv;
+            resetRetryBackoff();
             lanSyncStore.setState({ online: true, error: '' });
             if (result.packet) {
                 if (result.packet.iv !== receivedIv) {
@@ -677,8 +720,17 @@ function cycle(force: boolean): Promise<void> {
             await publishPacket();
             publishView(state.inbox?.length ? '远端更新已暂存；换回本端或点击“立即同步”时接续' : '已连接，同步进度已更新');
         } catch (error) {
-            recordDiagnostic('同步', '交换同步数据', '失败', { stage, code: diagnosticErrorKind(error) });
-            lanSyncStore.setState({ online: false, error: error instanceof Error ? error.message : String(error), message: '同步失败，内容保留在本机，重新发现设备后会重试' });
+            consecutiveFailures = Math.min(consecutiveFailures + 1, 6);
+            const delayMs = Math.min(MAX_RETRY_BACKOFF_MS, 15_000 * (2 ** (consecutiveFailures - 1)));
+            retryAfter = Date.now() + delayMs;
+            const message = error instanceof Error ? error.message : String(error);
+            const queueCount = host?.incomingIds?.length ?? host?.queue?.length ?? 0;
+            recordDiagnostic('同步', '交换同步数据', '失败', {
+                stage,
+                code: diagnosticErrorKind(error),
+                detail: diagnosticLabel(`${message}（待处理 ${queueCount} 包，${Math.round(delayMs / 1000)} 秒后重试）`),
+            });
+            lanSyncStore.setState({ online: false, error: message, message: '同步失败，内容保留在本机，重新发现设备后会重试' });
         } finally { publishView(); lanSyncStore.setState({ busy: false }); }
     })().finally(() => { running = undefined; });
 }
@@ -686,6 +738,7 @@ export async function syncNow(requestLocalAccess = false) {
     await waitCycle();
     if (!syncRuntimeReady() || busy() || syncAssetsEditing()) { publishView('请等待角色初始化、生成或编辑完成后再同步'); return; }
     if (state.enabled && requestLocalAccess) await requireLocalNetwork(true);
+    resetRetryBackoff();
     manualSyncRequested = true;
     try { await cycle(true); } finally { manualSyncRequested = false; }
 }

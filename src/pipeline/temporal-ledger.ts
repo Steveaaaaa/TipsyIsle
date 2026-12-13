@@ -78,12 +78,16 @@ export function applyFactChange(facts: Map<string, TemporalFact>, action: FactCh
     else if (action.kind === 'pin') facts.set(old.id, { ...old, pinned: action.pinned });
     else if (action.kind === 'edit') facts.set(old.id, { ...old, ...action.fields });
 }
-export function validLedgerEntries(branchId: string, nodes: ChatMessageNode[]) {
+export function validLedgerEntries(branchIds: string | readonly string[], nodes: ChatMessageNode[]) {
+    const allowed = typeof branchIds === 'string' ? [branchIds] : branchIds;
+    const rank = new Map(allowed.map((id, index) => [id, index]));
     return nodes.flatMap((node, index) => {
-        const candidates = node.ledgerEntries?.filter(entry => entry.branchId === branchId && entry.upToMessageId === node.id && entry.swipeId === swipeId(node));
+        const candidates = node.ledgerEntries?.filter(entry => rank.has(entry.branchId) && entry.upToMessageId === node.id && entry.swipeId === swipeId(node));
         if (!candidates?.length) return [];
         const revision = sceneRevision(nodes.slice(0, index + 1));
-        return candidates.filter(entry => entry.revision === revision);
+        return candidates
+            .filter(entry => entry.revision === revision)
+            .sort((left, right) => rank.get(right.branchId)! - rank.get(left.branchId)!);
     });
 }
 export function projectLedger(arcs: SceneArc[], entries: LedgerEntry[], nodes: ChatMessageNode[]) {

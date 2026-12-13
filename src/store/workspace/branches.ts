@@ -6,6 +6,7 @@ import { getSchemaValues } from '../../registry/schema-registry';
 import { scopedVariableStore, getScopedVariables, readScopedVariables, replaceScopedVariables } from '../scoped-variable-store';
 import { activePath, removeStoryBranch, swipeId, routeKey, storyRoutes, withSwipe } from '../chat-tree';
 import { branchMessageVariable, branchMessageVariables, captureVariablePages, createBranchVariableRemapper, type BranchState } from '../branch-state';
+import { remapForkPointLedger, remapPreservedRouteLedger } from '../branch-ledger';
 import { compatibilityComposer } from '../../compatibility/composer-bridge';
 import { routeGraph, routeRootId } from '../../plugins/native/route-graph';
 import { resetCompatibilityBranch, saveCompatibilityBeforeRouteChange } from '../../compatibility/runtime-client';
@@ -193,6 +194,9 @@ export function preserveReplyVersion(node: ChatMessageNode): void {
         draft.messages.push(copy);
         const target = draft.messages.find(item => item.id === node.id)!;
         target.branchOrigin ??= node.id;
+        target.sceneArcs = undefined;
+        target.ledgerEntries = undefined;
+        target.volumes = undefined;
         target.nativeRouteAnchors = hasChildren ? Object.fromEntries(node.swipes.map((_, index) => [swipeId(node, index), `route:edit:${id}:${index}`])) : originalRoutes;
         const descendants = new Set([node.id]);
         for (let changed = true; changed;) {
@@ -203,6 +207,7 @@ export function preserveReplyVersion(node: ChatMessageNode): void {
             if (child.parentId === node.id) child.parentId = id;
             remapBranchSnapshots(child, new Map([[node.id, id]]));
         }
+        remapPreservedRouteLedger(draft.messages, node.id, id, descendants, draft.chatMetadata);
     });
     scopedVariableStore.setState(draft => { draft.message[id] = draft.message[node.id] ?? {}; });
 }
@@ -311,6 +316,14 @@ export async function retryStoryFrom(id: string, index?: number, internal = fals
         copy.parentId = parent?.id ?? null;
         copy.parentSwipeId = parent ? swipeId(parent) : undefined;
         copy.floor = source.floor;
+        const sourceIndex = path.findIndex(item => item.id === source.id);
+        const prefixPath = sourceIndex >= 0 ? [...path.slice(0, sourceIndex), withSwipe(source, selected)] : [withSwipe(source, selected)];
+        const currentState = workspaceStore.getState();
+        remapForkPointLedger(
+            source, copy, prefixPath, selectedKey,
+            JSON.stringify([currentState.activeChatId, `route:fork:${nextId}`]),
+            currentState.chatMetadata, checkpoint.continuation.chatMetadata,
+        );
         workspaceStore.setState(draft => { draft.messages.push(copy); draft.activeLeafId = copy.id; });
         activateBranch(copy.id, 0);
     });

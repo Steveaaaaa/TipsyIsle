@@ -7,9 +7,6 @@ import android.view.ViewGroup
 import android.webkit.*
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 
 /** Add fullscreen without replacing Wry's dialogs, permissions or file chooser. */
 internal class FullscreenChromeClient(
@@ -18,7 +15,6 @@ internal class FullscreenChromeClient(
 ) : WebChromeClient() {
     private var fullscreen: FrameLayout? = null
     private var exit: CustomViewCallback? = null
-    private val bars = WindowCompat.getInsetsController(activity.window, activity.window.decorView)
     private val back = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() = onHideCustomView()
     }
@@ -35,8 +31,7 @@ internal class FullscreenChromeClient(
         fullscreen = layer
         exit = callback
         decor.addView(layer, ViewGroup.LayoutParams(-1, -1))
-        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        bars.hide(WindowInsetsCompat.Type.systemBars())
+        activity.setCustomViewFullscreen(true)
         back.isEnabled = true
     }
 
@@ -48,8 +43,7 @@ internal class FullscreenChromeClient(
         back.isEnabled = false
         (layer.parent as? ViewGroup)?.removeView(layer)
         layer.removeAllViews()
-        bars.show(WindowInsetsCompat.Type.systemBars())
-        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+        activity.setCustomViewFullscreen(false)
         callback?.onCustomViewHidden()
     }
 

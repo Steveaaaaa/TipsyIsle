@@ -1,4 +1,4 @@
-import { activeAddress } from '../../plugins/native/route-graph';
+import { activeAddress, routeGraph } from '../../plugins/native/route-graph';
 import { hostMessageHidden } from '../../compatibility/chat-message-codec';
 import { archiveModelParameters, parseConnectionProfiles, profileFromSettings } from '../../core/model-profiles';
 import { streamLlmCompletion } from '../../core/platform-bridge';
@@ -14,9 +14,10 @@ import { workspaceStore } from './state';
 import { commitWorkspaceMutation } from './storage';
 import { setStatusBanner } from './notice';
 import { extractChanges, ledgerMessages, makeFact, projectLedger, resolveEnding, validLedgerEntries, type FactDraft, type FactEnding, type LedgerAction, type SceneFields } from '../../pipeline/temporal-ledger';
-import { swipeId } from '../chat-tree';
+import { routeKey, swipeId } from '../chat-tree';
 import { nextVolume, validVolumes, volumeMessage } from '../../pipeline/volume-summary';
 import { archiveText, archiveBatch, archiveContext, extractiveBeat } from '../../pipeline/archive-batch';
+import { normalizeArchivePayload } from '../../pipeline/archive-normalize';
 import { parseArchiveResponse } from '../../core/archive-response';
 import { archiveRequestDeadline } from '../../core/archive-request';
 import { createReactiveStore } from '../reactive-store';
@@ -46,18 +47,35 @@ export function scenePath(state = workspaceStore.getState()) {
     return value;
 }
 
+function branchLineage(chatId: string, messages: ChatMessageNode[], settledPath: ChatMessageNode[]): string[] {
+    if (!chatId || !settledPath.length) return [];
+    const graph = routeGraph(messages);
+    const seen = new Set<string>();
+    const lineage: string[] = [];
+    for (let i = settledPath.length - 1; i >= 0; i--) {
+        const vertex = graph.vertices.get(routeKey(settledPath[i]));
+        if (!vertex) continue;
+        const id = JSON.stringify([chatId, vertex.routeId]);
+        if (!seen.has(id)) { seen.add(id); lineage.push(id); }
+    }
+    return lineage;
+}
+
 function resolveScenePath(state: ReturnType<typeof workspaceStore.getState>) {
     const path = getActiveChatMessages(state);
     let settledEnd = path.length;
     while (settledEnd && (path[settledEnd - 1].extra?.tipsy_generation_incomplete || path[settledEnd - 1].extra?.tipsy_generation_terminal)) settledEnd--;
-    const address = state.sessionKind === 'free' ? null : activeAddress(state.activeChatId, state.messages, path[settledEnd - 1]);
+    const settledPath = path.slice(0, settledEnd);
+    const address = state.sessionKind === 'free' ? null : activeAddress(state.activeChatId, state.messages, settledPath[settledPath.length - 1]);
     const branchId = address ? JSON.stringify([address.chatId, address.routeId]) : '';
+    const lineage = address ? branchLineage(state.activeChatId, state.messages, settledPath) : [];
+    const effectiveLineage = branchId ? (lineage[0] === branchId ? lineage : [branchId, ...lineage.filter(id => id !== branchId)]) : [];
     const nodes = path.filter(node => !hostMessageHidden(node, state.chatMetadata) && !node.extra?.tipsy_generation_incomplete && !node.extra?.tipsy_generation_terminal)
         .map(node => { const content = routeContent(node, state.chatMetadata); return content === node.content ? node : { ...node, content }; });
-    const entries = branchId ? validLedgerEntries(branchId, nodes) : [];
+    const entries = effectiveLineage.length ? validLedgerEntries(effectiveLineage, nodes) : [];
     const retired = new Set(entries.flatMap(({ action }) => action.kind === 'retire' ? [action.id] : []));
-    const base = branchId ? validArcs(branchId, nodes, retired) : [];
-    const ledger = projectLedger(base, entries, nodes), chapters = validVolumes(nodes, ledger.arcs, ledger.facts);
+    const base = effectiveLineage.length ? validArcs(effectiveLineage, nodes, retired) : [];
+    const ledger = projectLedger(base, entries, nodes), chapters = validVolumes(nodes, ledger.arcs, ledger.facts, effectiveLineage);
     const version = JSON.stringify([branchId, state.branchEpoch, sceneRevision(nodes), base.map(arc => arc.id), entries.map(entry => entry.id), chapters.volumes.map(volume => volume.id)]);
     return { branchId, nodes, version, ...ledger, ...chapters };
 }
@@ -207,7 +225,7 @@ export async function archiveSceneMemory(manual = false, rebuildThrough = 0): Pr
             if (path.version !== level.version) break;
             if (path.loose.length >= 4) {
                 const model = String(settings['api.model'] ?? ''), tokenizer = settings['sampler.tokenizer'] as TokenizerSelection;
-                const volume = nextVolume(path.loose, path.volumes, path.facts, level.available, guardCounter(model,tokenizer,await prepareTokenCounter(model,tokenizer)));
+                const volume = nextVolume(path.loose, path.volumes, path.facts, level.available, guardCounter(model,tokenizer,await prepareTokenCounter(model,tokenizer)), branchId);
                 if (volume) {
                     await enqueuePersistentOperation(async () => {
                         await waitForReplicaCommit();
@@ -263,8 +281,12 @@ export async function archiveSceneMemory(manual = false, rebuildThrough = 0): Pr
                 }
             };
             const freeze = (raw: ReturnType<typeof parseArchiveResponse>) => {
-                const scene = freezeScene(raw,candidates,branchId,level.last?.id ?? null,true,(node,quote)=>archiveText(node).includes(quote));
-                if (scene) scene.factChanges = extractChanges(raw.factChanges,candidates.filter(node=>node.floor<scene.time.toFloor),active);
+                const normalized = normalizeArchivePayload(raw, candidates, active, level.last, true);
+                const scene = freezeScene(normalized,candidates,branchId,level.last?.id ?? null,true,(node,quote)=>archiveText(node).includes(quote));
+                if (scene) {
+                    const changes = normalized && typeof normalized === 'object' ? (normalized as Record<string, unknown>).factChanges : undefined;
+                    scene.factChanges = extractChanges(changes,candidates.filter(node=>node.floor<scene.time.toFloor),active);
+                }
                 return scene;
             };
             const first = await request(false);
@@ -274,7 +296,7 @@ export async function archiveSceneMemory(manual = false, rebuildThrough = 0): Pr
             if (!candidate && mustAdvance) {
                 if (scenePath().version!==level.version) throw new Error('场景已变化，旧归档结果已丢弃。');
                 const retry = await request(true);
-                if (retry?.toFloor === candidates.at(-2)!.floor+1) {
+                if (retry && typeof retry === 'object') {
                     try { candidate = freeze(retry); } catch { candidate = undefined; }
                 }
                 candidate ??= freeze(extractiveBeat(candidates,level.last));

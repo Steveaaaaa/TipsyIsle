@@ -20,7 +20,9 @@ export function estimateTokenCount(text: string): number {
 export async function prepareTokenCounter(model = '', selection: TokenizerSelection = 'auto', timing?: TokenCounterTiming): Promise<PromptTokenCounter> {
     if (selection === 'estimate') return timing ? text => measureCount(estimateTokenCount, text, timing) : estimateTokenCount;
     const startedAt = timing ? performance.now() : 0;
-    const encoding = selection === 'auto' ? /^(?:gpt-(?:4o|4\.1|5|6)|o[1-9])(?:[-.]|$)/i.test(model) ? 'o200k_base' : 'cl100k_base' : selection;
+    const encoding = selection === 'auto'
+        ? /^(?:gpt-3\.5|gpt-4(?!(?:o|\.\d)))(?:[-.]|$)/i.test(model) ? 'cl100k_base' : 'o200k_base'
+        : selection;
     if (!counters.has(encoding)) counters.set(encoding, (async () => {
         const tokenizer = encoding === 'o200k_base' ? await import('gpt-tokenizer/encoding/o200k_base') : await import('gpt-tokenizer/encoding/cl100k_base');
         const counts = new Map<string, number>();

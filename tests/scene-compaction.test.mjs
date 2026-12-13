@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
 import { build } from 'esbuild';
-import { countTokens } from 'gpt-tokenizer/encoding/cl100k_base';
+import { countTokens } from 'gpt-tokenizer/encoding/o200k_base';
 import { rm } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
@@ -9,16 +9,17 @@ import { validateManifestRelationships } from '../packages/plugin-sdk/package-fo
 import { runInNewContext } from 'node:vm';
 
 const bundle = resolve(`node_modules/.tipsy-scene-test-${process.pid}.mjs`);
-await build({ stdin: { contents: ['core/archive-request','core/archive-response','core/diagnostics','pipeline/archive-batch','plugins/native/guest-api','store/chat-tree','pipeline/volume-summary','pipeline/episodic-recall','core/recall-vectors','store/workspace/page-in','pipeline/temporal-ledger','pipeline/scene-arcs', 'pipeline/context-budget', 'pipeline/prompt-assembler', 'pipeline/template-runtime', 'core/model-profiles', 'core/platform-bridge', 'store/workspace/scene-memory', 'store/workspace/state', 'registry/schema-registry'].map(path => `export * from './src/${path}'`).join('\n'), resolveDir: process.cwd() },
+await build({ stdin: { contents: ['core/archive-request','core/archive-response','core/diagnostics','core/sync/activity','pipeline/archive-batch','pipeline/archive-normalize','plugins/native/guest-api','store/chat-tree','pipeline/volume-summary','pipeline/episodic-recall','core/recall-vectors','store/workspace/page-in','pipeline/temporal-ledger','pipeline/scene-arcs', 'pipeline/context-budget', 'pipeline/prompt-assembler', 'pipeline/template-runtime', 'core/model-profiles', 'core/platform-bridge', 'store/workspace/scene-memory', 'store/workspace/branches', 'store/workspace/state', 'registry/schema-registry'].map(path => `export * from './src/${path}'`).join('\n'), resolveDir: process.cwd() },
     outfile: bundle, bundle: true, format: 'esm', platform: 'node', packages: 'external', plugins: [{name:'raw-fixtures',setup(builder) {
         builder.onResolve({filter:/\?raw$/}, args => ({path:args.path,namespace:'fixture'}));
         builder.onLoad({filter:/.*/,namespace:'fixture'}, () => ({contents:'export default ""'}));
     }}] });
 after(() => rm(bundle, { force: true }));
-const { historyPolicy, workingHistoryText, freezeScene, validArcs, arcMessage, watermarks, archiveNeeded, effectiveContextLimit, guardMessages, streamLlmCompletion,
+const { historyPolicy, workingHistoryText, freezeScene, validArcs, arcMessage, watermarks, archiveNeeded, effectiveContextLimit, guardMessages, guardCounter, prepareGuardCounter, streamLlmCompletion,
     assemblePromptPipeline, TemplateRuntime, settingsPatchFromProfile, profileFromSettings, workspaceStore, schemaRegistryStore,
     prepare, activePath, archiveModelParameters, nextVolume, volumeMessage, validVolumes, recallDocuments, rankRecall, recallMessages, appendRecallTail, recallSimilarities, pageIn,
-    archiveRequestDeadline, archiveSceneMemory, archiveActivity, cancelSceneArchive, archiveText, archiveBatch, parseArchiveResponse, diagnosticsStore, recordStoryBudget, sceneWaterLevel, scenePath, editSceneMemory, readLedgerPage, platformStorage, makeFact, extractChanges, ledgerMessages, applyFactChange } = await import(pathToFileURL(bundle));
+    archiveRequestDeadline, archiveSceneMemory, archiveActivity, cancelSceneArchive, archiveText, archiveBatch, normalizeArchivePayload, parseArchiveResponse, diagnosticsStore, recordStoryBudget, sceneWaterLevel, scenePath, editSceneMemory, readLedgerPage, platformStorage, makeFact, extractChanges, ledgerMessages, applyFactChange,
+    sealBranchPoint, retryStoryFrom, preserveReplyVersion, selectChatBranch, setStoryRuntimeLoading } = await import(pathToFileURL(bundle));
 const nodes = [...Array(7)].map((_, floor) => ({ floor, id: `m${floor}`, role: floor % 2 ? 'user' : 'assistant', speakerName: '岛民',
     content: `楼层${floor}：「潮水要涨了。」「明天再来。」`, swipes: ['原稿'], activeSwipeIndex: 0, swipeIds: [`候选${floor}`], parentId: floor ? `m${floor - 1}` : null }));
 const scene = (rows, previous = null) => freezeScene({ toFloor: rows[1].floor + 1, storyTime: '抵达当晚', location: '码头', participants: ['岛民'], summary: '岛民在码头相约。{{user}}',
@@ -79,14 +80,14 @@ test('real assembler appends literal frozen arcs after L0; later turns do not ch
 });
 
 test('final assembler guard accounts for a late author injection and preserves the latest user', async () => {
-    const row = { ...input(path.slice(0,6).map(node => ({...node, content: node.id.repeat(32)}))), maxContextTokens: 600 };
+    const row = { ...input(path.slice(0,6).map(node => ({...node, content: `${node.id}故事`.repeat(20)}))), maxContextTokens: 600 };
     const runtime = new TemplateRuntime(row);
-    runtime.generationDataReady = async messages => [...messages, { role:'system', content:'x'.repeat(240), tokens:0, sourceId:'late', sourceLabel:'late' }];
+    runtime.generationDataReady = async messages => [...messages, { role:'system', content:'附加剧情设定'.repeat(40), tokens:0, sourceId:'late', sourceLabel:'late' }];
     const result = await assemblePromptPipeline(row, runtime);
     assert.ok(result.droppedHistoryCount > 0);
     assert.ok(!result.messages.some(message => message.sourceId === 'm0'));
     assert.ok(result.messages.some(message => message.sourceId === 'm5'));
-    assert.deepEqual(guardMessages(result.messages, { limit:600, response:64 }, text => Buffer.byteLength(text)).dropped, 0);
+    assert.deepEqual(guardMessages(result.messages, { limit:600, response:64 }, await prepareGuardCounter('gpt-4o', 'estimate')).dropped, 0);
 });
 
 test('story history and ledger share the markup policy: keep two raw floors, preserve visible status, allow opt-out',async t=>{
@@ -152,7 +153,7 @@ test('transport rejects a late oversized tool schema before any network call', a
     let calls = 0;
     t.mock.method(globalThis, 'fetch', async () => { calls++; throw Error('unexpected transport'); });
     await assert.rejects(streamLlmCompletion({model:'relay', source:'openai', baseUrl:'https://example.invalid', apiKey:'',
-        parameters:{max_tokens:64,tools:[{description:'x'.repeat(600)}]}, messages:[{role:'user',content:'keep me'}],
+        parameters:{max_tokens:64,tools:[{description:'x'.repeat(2400)}]}, messages:[{role:'user',content:'keep me'}],
         contextBudget:{limit:512,response:1,tokenizer:'estimate'}, onToken(){} }), /未发送请求/);
     assert.equal(calls,0);
 });
@@ -217,7 +218,8 @@ test('archive caps every request including instructions and facts; cancellation 
         const req=JSON.parse(init.body), rows=JSON.parse(req.messages[1].content); starts.push(rows[0].floor);
         assert.ok(rows.length<=24); assert.equal(req.max_tokens,16384);
         assert.ok(req.messages.reduce((total,row)=>total+countTokens(row.content)+8,0)<=32768*.4);
-        assert.ok(req.messages.reduce((total,row)=>total+Buffer.byteLength(row.content)+8,0)+req.max_tokens+Math.ceil(32768*.05)<32768);
+        const hard = guardCounter('relay', 'auto', countTokens);
+        assert.ok(req.messages.reduce((total,row)=>total+hard(row.content)+8,0)+req.max_tokens+Math.ceil(32768*.05)<32768);
         assert.doesNotMatch(JSON.stringify(req.messages),/data:image|变量操作|不该发送分镜/);
         assert.match(archiveActivity.getState().byBranch[route],new RegExp(`#${rows[0].floor}–#${rows.at(-1).floor}`));
         if(stop && starts.length===2){cancelSceneArchive(route);init.signal.throwIfAborted();}
@@ -532,7 +534,7 @@ test('L1-B freezes only the oldest 4–6 scenes, survives append, and rolls back
     const facts = scenePath().facts;
     assert.equal(nextVolume(arcs,[],facts,200000,lengthOf),undefined); assert.equal(nextVolume(arcs.slice(0,3),[],facts,10,lengthOf),undefined);
     assert.equal(nextVolume(arcs.slice(0,4),[],facts,10,lengthOf).arcIds.length,4);
-    schemaRegistryStore.setState({values:{...config.values,'memory.auto':true,'memory.profile':'current','api.custom_url':'https://example.invalid','api.model':'relay','sampler.tokenizer':'estimate','sampler.max_tokens':64,'api.context_window':4800}});
+    schemaRegistryStore.setState({values:{...config.values,'memory.auto':true,'memory.profile':'current','api.custom_url':'https://example.invalid','api.model':'relay','sampler.tokenizer':'estimate','sampler.max_tokens':64,'api.context_window':2800}});
     assert.match(await archiveSceneMemory(),/已合并 1 卷/);
     const saved = workspaceStore.getState(), memory = scenePath(), [volume] = memory.volumes;
     assert.deepEqual(volume.arcIds,arcs.slice(0,6).map(arc=>arc.id)); assert.deepEqual(memory.loose,[arcs[6]]);
@@ -575,4 +577,120 @@ test('SDK recall requires both grants and exposes only bounded candidate reads',
         const page = await api.story.readMessages(); return [{target:page.messages[0].ref,start:0,length:1}];
     }}};
     assert.deepEqual(JSON.parse(await guest(plugin,'memoryRecall','{"beforeFloor":3}',JSON.stringify({hostApi:'1.2.0',settings:{}}))),[{target,start:0,length:1}]);
+});
+
+test('archive parser and normalizer tolerate reasoning tags, prose wrappers, trailing commas, minor quote drift and extra fact fields', async t => {
+    const before = workspaceStore.getState(), settings = schemaRegistryStore.getState();
+    t.after(() => { workspaceStore.setState(before); schemaRegistryStore.setState(settings); });
+    const wrapped = '<think>分析楼层边界中...</think>\n好的，这是归档结果：\n```json\n{\n  "toFloor": "第7楼",\n  "storyTime": "抵达当晚",\n  "location": "码头",\n  "participants": "岛民、访客",\n  "summary": "岛民提醒潮水要涨了，双方约好明天再来码头会合。",\n  "verbatimQuotes": [\n    {"speaker": "岛民", "floor": "3", "quote": "“潮水要涨了!”"},\n    {"speaker": "岛民", "floor": 1, "quote": "完全编造的原话"}\n  ],\n  "factChanges": {\n    "add": [\n      {"category": "约定", "entities": "岛民", "statement": "明天再来码头", "floor": "2", "storyTime": "抵达当晚", "status": "active", "end": null, "supersedes": "", "extraNote": "ignored"},\n      {"category": "invalid_cat", "entities": ["岛民"], "statement": "应该跳过", "floor": 2}\n    ],\n    "close": [\n      {"id": "non-existent-id", "status": "已兑现", "floor": 2, "storyTime": "当晚", "reason": "幻觉ID应被跳过"}\n    ]\n  },\n}\n```\n以上。';
+    const parsed = parseArchiveResponse(wrapped, 'stop');
+    assert.equal(parsed.toFloor, '第7楼');
+    const normalized = normalizeArchivePayload(parsed, nodes, [], undefined, true);
+    assert.equal(normalized.toFloor, 6);
+    assert.deepEqual(normalized.participants, ['岛民', '访客']);
+    assert.equal(normalized.verbatimQuotes.length, 1);
+    assert.equal(normalized.verbatimQuotes[0].quote, '潮水要涨了。');
+    assert.equal(normalized.verbatimQuotes[0].floor, 3);
+    assert.equal(normalized.factChanges.add.length, 1);
+    assert.equal(normalized.factChanges.add[0].category, 'promise');
+    assert.equal(normalized.factChanges.close.length, 0);
+
+    const messages = nodes.map((node, index) => ({ ...node, parentSwipeId: nodes[index - 1]?.swipeIds[0] }));
+    workspaceStore.setState({ messages, activeChatId: 'tolerant-archive', activeLeafId: 'm6' });
+    schemaRegistryStore.setState({ values: { ...settings.values, 'memory.profile': 'current', 'api.custom_url': 'https://example.invalid', 'api.model': 'relay', 'api.context_window': 32768 } });
+    t.mock.method(platformStorage, 'saveSnapshots', async () => {});
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async url => {
+        if (url === '/api/tipsy-isle/health') return new Response('', { status: 404 });
+        calls++;
+        return Response.json({ choices: [{ finish_reason: 'stop', message: { content: wrapped } }] });
+    });
+    const message = await archiveSceneMemory(true);
+    assert.match(message, /已冻结 1 个完整场景/);
+    assert.equal(calls, 1);
+    assert.equal(scenePath().arcs.length, 1);
+    assert.equal(scenePath().arcs[0].time.toFloor, 6);
+    assert.equal(scenePath().facts.length, 1);
+    assert.equal(scenePath().facts[0].category, 'promise');
+});
+
+test('story branches inherit ancestor memory ledger and isolate subsequent edits across forks and preserved edits', async t => {
+    const before = workspaceStore.getState();
+    const prevWindow = globalThis.window;
+    t.after(() => {
+        workspaceStore.setState(before);
+        if (prevWindow === undefined) delete globalThis.window;
+        else globalThis.window = prevWindow;
+    });
+    if (!globalThis.window) globalThis.window = { dispatchEvent() {} };
+    setStoryRuntimeLoading(false);
+    t.mock.method(platformStorage, 'saveSnapshots', async () => {});
+
+    const messages = nodes.map((node, index) => ({ ...node, parentSwipeId: nodes[index - 1]?.swipeIds[0] }));
+    workspaceStore.setState({ messages, activeChatId: 'branch-ledger', activeLeafId: 'm4', sessionKind: 'character', branchEpoch: 0 });
+    const rootRoute = scenePath().branchId;
+    const arc1 = { ...scene(messages, null), branchId: rootRoute, factChanges: [{ kind: 'add', fact: makeFact({ ...draft, floor: 1, statement: '主线第一章约定' }, messages) }] };
+    const arc2 = { ...scene(messages.slice(2), arc1.id), branchId: rootRoute, factChanges: [{ kind: 'add', fact: makeFact({ ...draft, floor: 3, statement: '主线第二章约定' }, messages) }] };
+    workspaceStore.setState(draftState => {
+        draftState.messages[1].sceneArcs = [arc1];
+        draftState.messages[3].sceneArcs = [arc2];
+    });
+    // Add a manual fact on the current head (m4), then seal m4 as a resumable branch point.
+    await editSceneMemory(scenePath().version, { kind: 'add', draft: { ...draft, floor: 5, statement: '分叉点上的手动事实' } });
+    sealBranchPoint(true);
+
+    // Fork from m4 via retryStoryFrom -> new route should inherit arc1, arc2, their facts, and the manual fact on m4.
+    await retryStoryFrom('m4', 0, true);
+    const forkedPath = scenePath();
+    assert.notEqual(forkedPath.branchId, rootRoute);
+    assert.deepEqual(forkedPath.arcs.map(arc => arc.id), [arc1.id, arc2.id]);
+    assert.deepEqual(forkedPath.facts.map(fact => fact.statement).sort(), ['主线第一章约定', '主线第二章约定', '分叉点上的手动事实'].sort());
+
+    // Edit ledger on the forked branch; original route must remain completely unaffected.
+    await editSceneMemory(forkedPath.version, { kind: 'add', draft: { ...draft, floor: 5, statement: '分支独有事实' } });
+    assert.ok(scenePath().facts.some(fact => fact.statement === '分支独有事实'));
+
+    // Switch back to original route m4: original ledger stays intact and does not leak fork's edits.
+    await selectChatBranch('m4', true);
+    const backToRoot = scenePath();
+    assert.equal(backToRoot.branchId, rootRoute);
+    assert.deepEqual(backToRoot.arcs.map(arc => arc.id), [arc1.id, arc2.id]);
+    assert.ok(!backToRoot.facts.some(fact => fact.statement === '分支独有事实'));
+    assert.ok(backToRoot.facts.some(fact => fact.statement === '分叉点上的手动事实'));
+
+    // preserveReplyVersion on m2 (middle node with descendants m3, m4) must keep original route's ledger intact.
+    const m2 = workspaceStore.getState().messages.find(item => item.id === 'm2');
+    preserveReplyVersion(m2);
+    workspaceStore.setState(draftState => { draftState.activeLeafId = 'm4'; });
+    const preservedPath = scenePath();
+    assert.deepEqual(preservedPath.arcs.map(arc => arc.id), [arc1.id, arc2.id]);
+    assert.ok(preservedPath.facts.some(fact => fact.statement === '主线第二章约定'));
+    assert.ok(preservedPath.facts.some(fact => fact.statement === '分叉点上的手动事实'));
+});
+
+test('non-OpenAI models do not over-count Chinese prompts as raw UTF-8 bytes in a 200k window', async () => {
+    // ~95k real modern-tokenizer (o200k) tokens of Chinese prose (~270k+ UTF-8 bytes) must fit comfortably inside a 200k window.
+    const chunk = '微醺屿港口夜雾漫过石阶，灯火在潮水中轻轻晃动，众人商议次日启航的路线与约定。';
+    const chunkTokens = countTokens(chunk);
+    const repeats = Math.floor(95_000 / chunkTokens);
+    const body = chunk.repeat(repeats);
+    assert.ok(Buffer.byteLength(body) > 200_000, 'fixture should exceed 200k UTF-8 bytes to reproduce the old bug');
+    for (const model of ['claude-sonnet-4-20250514', 'gemini-2.5-pro', 'deepseek-chat']) {
+        const counter = await prepareGuardCounter(model, 'auto');
+        const result = guardMessages(
+            [{ role: 'system', content: body, sourceId: 'sys', sourceLabel: 'sys' }, { role: 'user', content: '继续故事', sourceId: 'u1', sourceLabel: 'u1' }],
+            { limit: 200_000, response: 8192 },
+            counter,
+        );
+        assert.equal(result.dropped, 0);
+        assert.ok(result.used < 130_000, `expected ${model} guard cost < 130k, got ${result.used}`);
+    }
+    // Truly oversized prompt must still be rejected before sending.
+    const oversized = chunk.repeat(Math.ceil(190_000 / chunkTokens));
+    const claudeCounter = await prepareGuardCounter('claude-sonnet-4-20250514', 'auto');
+    assert.throws(() => guardMessages(
+        [{ role: 'system', content: oversized, sourceId: 'sys', sourceLabel: 'sys' }, { role: 'user', content: '继续', sourceId: 'u1', sourceLabel: 'u1' }],
+        { limit: 200_000, response: 8192 },
+        claudeCounter,
+    ), /未发送请求/);
 });
