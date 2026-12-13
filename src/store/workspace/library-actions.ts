@@ -489,7 +489,7 @@ export async function deleteWorkspaceCharacters(ids: readonly string[], deleteCh
         if (leaf) captureMessageSnapshot(leaf.id);
         state = workspaceStore.getState();
     }
-    await persistWorkspaceNow();
+    if (switching) await persistWorkspaceNow();
     const archives = await listChatArchives();
     const nextCard = switching ? state.characters.find(item => !selected.has(item.id)) : undefined;
     const recent = switching && nextCard ? [...archives].reverse().find(chat => chat.characterId === nextCard.id) : undefined;

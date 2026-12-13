@@ -362,7 +362,8 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
             return;
         }
         if (data.kind === 'compat:runtime-error') {
-            recordDiagnostic('兼容', data.area === 'author' ? '作者互动界面' : '作者运行环境', '失败', { stage: '运行中', code: 'RUNTIME_ERROR' });
+            recordDiagnostic('兼容', data.area === 'author' ? '作者互动界面' : '作者运行环境', '失败', { stage: '运行中',
+                code: data.code === 'INVALID_ARRAY_LENGTH' ? 'INVALID_ARRAY_LENGTH' : 'RUNTIME_ERROR' });
             return;
         }
         if (data.kind === 'compat:snapshot-timing') {

@@ -10,5 +10,7 @@ self.onmessage = async (event: MessageEvent<{ file: File } | { chat: ArchivedCha
             const result = await encodeStoryFile(request.chat, request.character,request.images);
             self.postMessage({ result }, { transfer: [result.buffer] });
         }
-    } catch (error) { self.postMessage({ error: error instanceof Error ? error.message : String(error) }); }
+    } catch (error) {
+        self.postMessage({ error: error instanceof Error ? error.message : String(error), errorName: error instanceof Error ? error.name : undefined });
+    }
 };

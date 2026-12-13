@@ -1019,7 +1019,7 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
         promptNames: { userName: assemblyInput.userName, charName: assemblyInput.character.name },
         stream: resolvedStream,
         signal: controller.signal,
-        ...(spresetProcessor && spresetOutputConfig?.consumeToolCalls ? { requireReplyText: false } : {}),
+        requireReplyText: !(spresetProcessor && spresetOutputConfig?.consumeToolCalls),
         ...(spresetProcessor ? {
             onToolCallsDelta: (calls: CompletionToolCall[]) => {
                 if (controller.signal.aborted) return;

@@ -9,7 +9,8 @@ import { scopedVariableStore } from '../../store/scoped-variable-store';
 import { APPEARANCE_SNAPSHOT, appearanceStore, decodeAppearance, isAppearanceLibrarySnapshot } from '../../theme/appearance-store';
 import { listChatArchives, loadChatArchive, summarizeChat, type ArchivedChat } from '../../store/chat-archives';
 import { enqueuePersistentOperation, persistStateTransaction, registeredSnapshots } from '../../store/persistence';
-import { lanControl, requestPeer } from './transport';
+import { lanControl, publishLanPacket, readLanPacket, requestPeer } from './transport';
+import { diagnosticErrorKind, diagnosticOperation, recordDiagnostic } from '../diagnostics';
 import { requireLocalNetwork } from '../native-runtime';
 import { SYNC_KEY, copySyncState, revise, mergeRevisions, materializeValue, canonical, sameAuthorStory, sameRevisionValue, authToken, type SyncState, type SyncPacket, type SyncOptions, type LanStatus, type SealedPacket } from './protocol';
 import { carryNativePluginState } from './story-merge';
@@ -80,7 +81,7 @@ async function publishPacket(): Promise<SealedPacket> {
         outgoingCache = { signature, packet: await sealPacket(outgoing, state.hostingSecret!, !!state.remoteOptions?.imageReferences) };
     }
     if (publishedIv !== outgoingCache.packet.iv) {
-        await lanControl('publish', { packet: outgoingCache.packet });
+        await publishLanPacket(outgoingCache.packet);
         publishedIv = outgoingCache.packet.iv;
     }
     return outgoingCache.packet;
@@ -520,7 +521,10 @@ export function initializeLanSync(): Promise<void> {
             wasBusy = nowBusy;
         });
         dirty = true;
-        if (state.enabled) try { await openListener(); void prepareSyncHistory().catch(() => {}); } catch (error) { lanSyncStore.setState({ error: String(error) }); }
+        if (state.enabled) try { await openListener(); void prepareSyncHistory().catch(() => {}); } catch (error) {
+            recordDiagnostic('同步', '恢复互通服务', '失败', { code: diagnosticErrorKind(error) });
+            lanSyncStore.setState({ error: String(error) });
+        }
         const tick = () => { if (state.enabled && syncIsQuiet()) void cycle(false); };
         setInterval(tick, 15000);
         document.addEventListener('visibilitychange', () => { nextConnection = 0; tick(); });
@@ -531,7 +535,12 @@ export function initializeLanSync(): Promise<void> {
         tick();
         void import('../story-gallery').then(module => module.drainGalleryCleanup()).catch(error => console.error('图库清理等待重试', error));
         publishView();
-    })().catch(error => { started = undefined; lanSyncStore.setState({ error: String(error) }); throw error; });
+    })().catch(error => {
+        started = undefined;
+        recordDiagnostic('同步', '初始化局域网互通', '失败', { code: diagnosticErrorKind(error) });
+        lanSyncStore.setState({ error: String(error) });
+        throw error;
+    });
 }
 async function waitCycle() { if (running) await running; }
 export async function refreshDevices() {
@@ -563,16 +572,24 @@ export async function stopHosting() {
 }
 export async function pairDevice(address: string, secret: string, expectedId?: string) {
     await waitCycle();
-    const normalized = new URL(address.includes('://') ? address.trim() : `http://${address.trim()}`);
-    if (!normalized.port) normalized.port = '5192';
-    await requireLocalNetwork(true);
-    const peer = { address: normalized.origin, secret: secret.replace(/\s/g, '') };
-    const info = await requestPeer<{ deviceId: string; name: string; protocol: number }>(peer, 'hello');
-    if (info.protocol !== 2) throw new Error('两端的故事分支版本不一致，请更新另一台设备后再同步');
-    if (info.deviceId === state.deviceId || expectedId && expectedId !== info.deviceId) throw new Error('设备身份不匹配，请重新发现设备');
-    state.peer = { ...peer, id: info.deviceId, name: info.name }; state.remoteHeads = {}; state.remoteOptions = undefined;
-    state.hostingSecret = peer.secret; state.enabled = true;
-    await saveState(); await openListener(); await syncNow();
+    const report = diagnosticOperation('同步', '设备配对');
+    let stage = '检查地址与权限';
+    try {
+        const normalized = new URL(address.includes('://') ? address.trim() : `http://${address.trim()}`);
+        if (!normalized.port) normalized.port = '5192';
+        await requireLocalNetwork(true);
+        const peer = { address: normalized.origin, secret: secret.replace(/\s/g, '') };
+        stage = '对端握手';
+        const info = await requestPeer<{ deviceId: string; name: string; protocol: number }>(peer, 'hello');
+        if (info.protocol !== 2) throw new Error('两端的故事分支版本不一致，请更新另一台设备后再同步');
+        if (info.deviceId === state.deviceId || expectedId && expectedId !== info.deviceId) throw new Error('设备身份不匹配，请重新发现设备');
+        stage = '保存配对并开启本机监听';
+        state.peer = { ...peer, id: info.deviceId, name: info.name }; state.remoteHeads = {}; state.remoteOptions = undefined;
+        state.hostingSecret = peer.secret; state.enabled = true;
+        await saveState(); await openListener();
+        report('成功', { stage });
+    } catch (error) { report('失败', { stage, code: diagnosticErrorKind(error) }); throw error; }
+    await syncNow();
 }
 export async function forgetPeer() {
     await waitCycle();
@@ -597,6 +614,7 @@ export async function useConflict(id: string) {
 
 function cycle(force: boolean): Promise<void> {
     return running ??= (async () => {
+        let stage = '准备本机同步';
         try {
             if (!syncRuntimeReady() || busy() || syncAssetsEditing() || !force && !syncIsQuiet()) return;
             if (!state.enabled) { publishView('请先开启局域网互通'); return; }
@@ -613,13 +631,17 @@ function cycle(force: boolean): Promise<void> {
             peerWasNearby = !!nearby;
             if (nearby && state.peer && state.peer.address !== nearby.address) { state.peer.address = nearby.address; await saveState(); }
             if (!nearby && state.peer) lanSyncStore.setState({ online: false });
-            for (const item of [...(host.queue ?? []), ...(host.incoming ? [host.incoming] : [])]) {
+            stage = '读取并接收积压同步包';
+            const queued = host.incomingIds?.map(id => ({ id, packet: undefined })) ?? [...(host.queue ?? []), ...(host.incoming ? [host.incoming] : [])];
+            for (const item of queued) {
                 if (busy() || !syncRuntimeReady() || syncAssetsEditing() || !force && !syncIsQuiet()) return;
-                const remote = await unsealPacket(item.packet, state.hostingSecret!);
+                const remote = await unsealPacket(item.packet ?? await readLanPacket(item.id), state.hostingSecret!);
                 await receive(remote); await lanControl('ack', { id: item.id });
             }
+            stage = '应用同步内容';
             if (!busy()) { await capturePending(); await applyInbox(false, undefined, force); }
             if (busy() || !syncRuntimeReady() || syncAssetsEditing() || !force && !syncIsQuiet()) return;
+            stage = '准备待发送同步包';
             await publishPacket();
             if (!state.peer?.address || !force && (!state.options.automatic || Date.now() < nextConnection)) { publishView(); return; }
             nextConnection = Date.now() + IDLE_SYNC_MS;
@@ -631,6 +653,7 @@ function cycle(force: boolean): Promise<void> {
             }
             const outgoing = await publishPacket();
             if (!force && sentIv === outgoing.iv) {
+                stage = '检查对端状态';
                 const info = await requestPeer<{ deviceId: string; packetId?: string | null }>(state.peer, 'hello');
                 if (info.deviceId !== state.peer.id) throw new Error('发现的地址不属于已配对设备');
                 lanSyncStore.setState({ online: true, error: '' });
@@ -638,7 +661,9 @@ function cycle(force: boolean): Promise<void> {
                     publishView(state.inbox?.length ? '远端剧情已暂存；换回本端或点击“立即同步”时接续' : '连接正常，暂无新内容'); return;
                 }
             }
+            stage = '与对端交换同步包';
             const result = await requestPeer<{ packet: SealedPacket | null }>(state.peer, 'exchange', outgoing);
+            stage = '接收并应用对端更新';
             sentIv = outgoing.iv;
             lanSyncStore.setState({ online: true, error: '' });
             if (result.packet) {
@@ -652,6 +677,7 @@ function cycle(force: boolean): Promise<void> {
             await publishPacket();
             publishView(state.inbox?.length ? '远端更新已暂存；换回本端或点击“立即同步”时接续' : '已连接，同步进度已更新');
         } catch (error) {
+            recordDiagnostic('同步', '交换同步数据', '失败', { stage, code: diagnosticErrorKind(error) });
             lanSyncStore.setState({ online: false, error: error instanceof Error ? error.message : String(error), message: '同步失败，内容保留在本机，重新发现设备后会重试' });
         } finally { publishView(); lanSyncStore.setState({ busy: false }); }
     })().finally(() => { running = undefined; });

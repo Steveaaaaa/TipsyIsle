@@ -19,7 +19,14 @@ function localJob<T>(payload: unknown, signal?: AbortSignal): Promise<T> {
         const abort = () => { finish(); reject(new DOMException('已取消读取', 'AbortError')); };
         if (signal?.aborted) { abort(); return; }
         signal?.addEventListener('abort', abort, { once: true });
-        worker.onmessage = ({ data }) => { finish(); if (data.error) reject(new Error(data.error)); else resolve(data.result); };
+        worker.onmessage = ({ data }) => {
+            finish();
+            if (data.error) {
+                const error = new Error(data.error);
+                if (typeof data.errorName === 'string') error.name = data.errorName;
+                reject(error);
+            } else resolve(data.result);
+        };
         worker.onerror = event => { finish(); reject(new Error(event.message || '故事存档处理失败')); };
         worker.postMessage(payload);
     });

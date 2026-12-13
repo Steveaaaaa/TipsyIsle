@@ -1,7 +1,7 @@
 import app from '../../package.json';
 import { createReactiveStore } from '../store/reactive-store';
 
-type Area = '启动' | '更新' | '模型' | '生成' | '导入' | '保存' | '兼容' | '插件';
+type Area = '启动' | '更新' | '模型' | '生成' | '导入' | '保存' | '兼容' | '插件' | '同步';
 type Result = '开始' | '进行中' | '成功' | '失败' | '跳过' | '取消';
 interface Details {
     stage?: string; code?: string; httpStatus?: number; elapsedMs?: number;

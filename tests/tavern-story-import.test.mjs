@@ -35,6 +35,20 @@ async function loadImport(t) {
 
 const tavernFile = (...rows) => new File([rows.map(row => JSON.stringify(row)).join('\r\n')], 'story.jsonl');
 
+test('single-character JSONL can carry avatar metadata while SillyTavern group data is rejected', async t => {
+    const { decodeStoryFile } = await loadImport(t);
+    const header = { character_name: 'Character', chat_metadata: {} };
+    const reply = { name: 'Character', mes: 'Current reply', original_avatar: 'character.png', swipe_id: 1,
+        swipes: ['Other reply', 'Current reply'], variables: [{ score: 1 }, { score: 2 }] };
+    const story = await decodeStoryFile(tavernFile(header, { name: 'Player', mes: 'Go on', is_user: true, original_avatar: 'player.png' }, reply));
+    assert.equal(story.characterName, 'Character');
+    assert.equal(story.messages.length, 2);
+    assert.deepEqual(story.messages[1].swipes.map(swipe => typeof swipe === 'string' ? swipe : swipe.content), reply.swipes);
+    assert.deepEqual(story.messages[1].extra.swipeVariables, { 0: { score: 1 }, 1: { score: 2 } });
+    await assert.rejects(decodeStoryFile(tavernFile(header, { ...reply, extra: { gen_id: 123 } })), { name: 'UnsupportedGroupChatError' });
+    await assert.rejects(decodeStoryFile(tavernFile({ chat_metadata: { group_id: 'group' } }, reply)), { name: 'UnsupportedGroupChatError' });
+});
+
 test('same-name character import replaces the existing card and saved branch snapshots without recreating the story', async t => {
     const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
     const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');

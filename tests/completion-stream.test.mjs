@@ -83,6 +83,59 @@ test('SSE stops reading and cancels at DONE', async (t) => {
   assert.equal(cancelled, true);
 });
 
+test('story reads past keepalives and a zero-usage prelude without a finish reason', async context => {
+  const response = sse('data: {"choices":[{"delta":{"role":"assistant"}}],"usage":{"prompt_tokens":53200,"completion_tokens":0}}\n\n',
+    'data: [DONE]\n\n', 'data: ping\n\n', ': heartbeat\n\n',
+    'data: {"choices":[{"delta":{"content":"<now_plot>正文</now_plot>"},"finish_reason":"stop"}]}\n\n',
+    'data: {"choices":[],"usage":{"completion_tokens":12}}\n\ndata: [DONE]\n\n');
+  response.headers.set('x-tipsy-buffered-stream', '1');
+  const {result, tokens} = await request(context, response, {requireReplyText:true});
+  assert.deepEqual(tokens, [['<now_plot>正文</now_plot>', '']]);
+  assert.deepEqual(result.usage, {promptTokens:53200, outputTokens:12});
+});
+
+test('story selects a nonempty alternative instead of saving the blank first choice', async context => {
+  const response = sse('data: {"choices":[{"index":0,"delta":{"content":""}}]}\n\n',
+    'data: {"choices":[{"index":1,"delta":{"content":"正文"},"finish_reason":"stop"}]}\n\n');
+  response.headers.set('x-tipsy-buffered-stream', '1');
+  const {result} = await request(context, response, {requireReplyText:true});
+  assert.equal(result.content, '正文');
+  assert.equal(result.candidates, undefined);
+});
+
+test('story does not commit a finished empty reply or wait past an explicit filter', async context => {
+  const response = sse('data: {"choices":[{"delta":{},"finish_reason":"content_filter"}],"usage":{"completion_tokens":0}}\n\ndata: [DONE]\n\n',
+    'data: broken-json\n\n');
+  await assert.rejects(request(context, response, {requireReplyText:true}), /过滤/);
+});
+
+const emptyEnd = 'data: {"choices":[{"delta":{}}],"usage":{"completion_tokens":0}}\n\ndata: [DONE]\n\n';
+
+test('story rejects an actual zero-token end rather than saving it as a turn', async context => {
+  await assert.rejects(request(context, sse(emptyEnd), {requireReplyText:true}), /未收到正文/);
+});
+
+test('manual stop cancels a pending read after an empty end', async context => {
+  const controller = new AbortController();
+  let cancelled = false;
+  const response = new Response(new ReadableStream({
+    start(stream) { stream.enqueue(encoder.encode(emptyEnd)); },
+    cancel() { cancelled = true; },
+  }));
+  const pending = request(context, response, {requireReplyText:true, signal:controller.signal});
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(pending, {name:'AbortError'});
+  assert.equal(cancelled, true);
+});
+
+test('story tool rounds can still return calls without prose', async context => {
+  const call = {id:'lookup', type:'function', function:{name:'lookup', arguments:'{}'}};
+  const response = sse(`data: ${JSON.stringify({choices:[{delta:{tool_calls:[call]},finish_reason:'tool_calls'}]})}\n\ndata: [DONE]\n\n`);
+  const {result} = await request(context, response, {requireReplyText:true, onToolCall() {}});
+  assert.deepEqual(result.tool_calls, [call]);
+});
+
 test('Android EOF without a terminal packet preserves decoded tokens but rejects the turn', async t => {
   const received = [];
   const response = sse('data: {"choices":[{"delta":{"content":"已收到正文"}}]}\n\n', 'data: {"choices":');

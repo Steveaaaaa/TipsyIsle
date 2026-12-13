@@ -58,6 +58,7 @@ export interface LanStatus {
     outgoing?: SealedPacket;
     nearby?: NearbyDevice[];
     queue?: Array<{ id: string; packet: SealedPacket }>;
+    incomingIds?: string[];
 }
 export const SYNC_KEY = 'lan_sync_state';
 /** Revision payloads are immutable. Copy the mutable envelope, not all story bodies. */

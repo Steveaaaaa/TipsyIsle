@@ -1,7 +1,7 @@
 import { platformFetch } from './native-runtime';
 import { providerUsage, withStreamUsage } from './provider-usage.mjs';
 import { prepareGuardCounter, guardMessages, type ContextBudget } from '../pipeline/context-budget';
-import { diagnosticErrorKind, diagnosticOperation, diagnosticTransport } from './diagnostics';
+import { diagnosticErrorKind, diagnosticOperation, diagnosticTransport, recordDiagnostic } from './diagnostics';
 import { geminiReplyAdapter, requestGeminiCompletion } from './gemini-completion';
 import { claudeReplyAdapter, requestClaudeCompletion } from './claude-completion';
 import { openAiResponsesReplyAdapter, requestOpenAiResponsesCompletion } from './openai-responses-completion';
@@ -125,17 +125,21 @@ function replyText(value: unknown): string {
 }
 
 class EmptyReplyError extends Error {
-    constructor(finishReason?: string) {
+    readonly detail: string;
+    constructor(finishReason?: string, usage?: CompletionUsage, hasReasoning = false) {
         super(finishReason === 'length' || finishReason === 'MAX_TOKENS'
             ? '模型在输出正文前已达到回复长度上限，请调高最大回复长度后重试。'
             : finishReason === 'content_filter' ? '模型服务过滤了这次回复，请调整消息后重试。'
+            : !finishReason && usage?.outputTokens === 0 ? '回复结束时输出计数为 0，未收到正文或结束原因。未自动重发。'
             : '模型接口没有返回可显示的正文，请重试。');
+        const reason = !finishReason ? '未提供' : ['stop', 'length', 'MAX_TOKENS', 'content_filter', 'tool_calls'].includes(finishReason) ? finishReason : '其他';
+        this.detail = `结束原因：${reason}；输出计数：${usage?.outputTokens ?? '未提供'}；收到思考：${hasReasoning ? '是' : '否'}`;
     }
 }
 
-function withCandidates(candidates: CompletionCandidate[], req: Pick<StreamCompletionRequest,'requireReplyText'>, finishReason?: string, usage?: CompletionUsage): CompletionResult {
-    const available = req.requireReplyText ? candidates.filter(candidate => candidate.content.trim()) : candidates;
-    if (!available.length) throw new EmptyReplyError(finishReason);
+function withCandidates(candidates: CompletionCandidate[], req: Pick<StreamCompletionRequest,'requireReplyText'|'onToolCall'>, finishReason?: string, usage?: CompletionUsage): CompletionResult {
+    const available = req.requireReplyText ? candidates.filter(candidate => candidate.content.trim() || (req.onToolCall && candidate.tool_calls?.length)) : candidates;
+    if (!available.length) throw new EmptyReplyError(finishReason, usage, candidates.some(candidate => !!candidate.reasoning));
     const hasUsage = usage && Object.keys(usage).length > 0;
     return { ...available[0], ...(hasUsage ? { usage } : {}), ...(available.length > 1 ? { candidates: available } : {}) };
 }
@@ -190,6 +194,7 @@ export async function streamLlmCompletion(req: StreamCompletionRequest): Promise
         return result;
     } catch (error) {
         const timedOut = req.signal?.reason?.name === 'TimeoutError';
+        if (error instanceof EmptyReplyError) detail = `${detail}；${error.detail}`;
         report(req.signal?.aborted && !timedOut ? '取消' : '失败', { stage, httpStatus, detail,
             code: timedOut ? 'TimeoutError' : httpStatus && httpStatus >= 400 ? 'HTTP_ERROR' : error instanceof EmptyReplyError ? 'EMPTY_REPLY' : req.signal?.aborted ? 'AbortError' : error instanceof InterruptedResponse ? 'STREAM_INTERRUPTED' : diagnosticErrorKind(error) });
         throw error;
@@ -344,8 +349,8 @@ async function readCompletionResponse(response: Response, req: Pick<StreamComple
 
     const reader = response.body.getReader();
     const cancelReader = () => { void reader.cancel().catch(()=>{}); };
-    const archiveSignal = req.archiveResponse ? req.signal : undefined;
-    archiveSignal?.addEventListener('abort',cancelReader,{once:true});
+    const readerSignal = req.archiveResponse || req.requireReplyText ? req.signal : undefined;
+    readerSignal?.addEventListener('abort',cancelReader,{once:true});
     const readChunk = async () => {
         req.signal?.throwIfAborted();
         const chunk = await reader.read();
@@ -359,6 +364,8 @@ async function readCompletionResponse(response: Response, req: Pick<StreamComple
     let fullReasoning = '';
     let eventData: string[] = [];
     let finished = false;
+    let emptyEndTimer: ReturnType<typeof setTimeout> | undefined;
+    let emptyEndState: '等待后续数据' | '继续接收' | '等待超时' | undefined;
     const requireTerminal = response.headers.get('x-tipsy-buffered-stream') === '1';
     let wholeMessage = false;
     let receivedMessage = false;
@@ -478,7 +485,7 @@ async function readCompletionResponse(response: Response, req: Pick<StreamComple
                 if (done) break;
                 buffer += decoder.decode(value, {stream:true});
             }
-        } finally { archiveSignal?.removeEventListener('abort',cancelReader); reader.releaseLock(); }
+        } finally { readerSignal?.removeEventListener('abort',cancelReader); reader.releaseLock(); }
         const body = (buffer + decoder.decode()).trim();
         if (!body) archiveFailure('ARCHIVE_EMPTY','中转站返回空响应；本批未保存。');
         if (body.startsWith('<')) archiveFailure('ARCHIVE_HTML','中转站返回 HTML 网页而非模型响应；请检查摘要接口地址或代理状态。');
@@ -495,6 +502,7 @@ async function readCompletionResponse(response: Response, req: Pick<StreamComple
     }
     if (req.stream === false && (contentType.includes('application/json') || contentType.split(';')[0].endsWith('+json'))) {
         try {
+            readerSignal?.removeEventListener('abort',cancelReader);
             reader.releaseLock();
             const raw = await response.json();
             req.signal?.throwIfAborted();
@@ -508,12 +516,23 @@ async function readCompletionResponse(response: Response, req: Pick<StreamComple
         if (!eventData.length || finished) return;
         const dataStr = eventData.join('\n').trim();
         eventData = [];
-        if (!dataStr) return;
-        if (dataStr === '[DONE]') { finished = true; return; }
+        if (!dataStr || /^(?:ping|heartbeat|keep-alive)$/i.test(dataStr)) return;
+        if (dataStr === '[DONE]') {
+            if (req.requireReplyText && usage.outputTokens === 0 && !finishReason && !fullContent.trim() && !fullReasoning && !toolCalls.size && !alternatives.size) {
+                emptyEndState = '等待后续数据';
+                emptyEndTimer ??= setTimeout(() => { emptyEndState = '等待超时'; finished = true; cancelReader(); }, 1500);
+            } else finished = true;
+            return;
+        }
         let parsed: Record<string, any>;
         try { parsed = JSON.parse(dataStr); }
         catch { throw new Error('LLM 接口返回了无法解析的流式数据'); }
         processPacket(parsed, true);
+        if (emptyEndTimer !== undefined && (fullContent.trim() || fullReasoning || finishReason || toolCalls.size || alternatives.size)) {
+            clearTimeout(emptyEndTimer);
+            emptyEndTimer = undefined;
+            emptyEndState = '继续接收';
+        }
     };
     const acceptLine = (line: string) => {
         if (!line) { dispatch(); return; }
@@ -574,7 +593,9 @@ async function readCompletionResponse(response: Response, req: Pick<StreamComple
                 break;
             }
         }
-        if (requireTerminal && !finished && (responseFormat === 'json-array' || !finishReason && !wholeMessage)) throw new InterruptedResponse();
+        const completedAlternative = req.requireReplyText && !fullContent.trim() && !toolCalls.size &&
+            [...alternatives.values()].find(candidate => candidate.content.trim())?.finishReason;
+        if (requireTerminal && !finished && emptyEndTimer === undefined && (responseFormat === 'json-array' || !finishReason && !wholeMessage && !completedAlternative)) throw new InterruptedResponse();
         if (archiveRefusal) return {content:'',reasoning:'',finishReason:'refusal'};
         if (!receivedMessage && !req.requireReplyText && !req.archiveResponse) throw new Error('LLM 接口未返回回复消息');
         const first = { content: fullContent, reasoning: fullReasoning, ...(finishReason && { finishReason }), ...(reasoningSignature ? { reasoning_signature: reasoningSignature } : {}),
@@ -583,7 +604,10 @@ async function readCompletionResponse(response: Response, req: Pick<StreamComple
             ...(tools.size ? { tool_calls: [...tools].sort(([a], [b]) => a - b).map(([, tool]) => tool) } : {}) }))];
         return withCandidates(candidates, req, finishReason, usage);
     } finally {
-        archiveSignal?.removeEventListener('abort',cancelReader);
+        clearTimeout(emptyEndTimer);
+        if (emptyEndState) recordDiagnostic('生成', '收到零计数空流结束标记', emptyEndState === '继续接收' ? '成功' : '跳过',
+            { stage: req.signal?.aborted ? '已取消' : emptyEndState === '等待后续数据' ? '未收到后续数据' : emptyEndState });
+        readerSignal?.removeEventListener('abort',cancelReader);
         try { await reader.cancel(); } catch { /* Preserve the original request error. */ }
         reader.releaseLock();
     }

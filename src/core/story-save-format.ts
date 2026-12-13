@@ -32,6 +32,13 @@ export interface TipsyStory {
 }
 export type StoryImport = TavernStory | TipsyStory;
 
+export class UnsupportedGroupChatError extends Error {
+    constructor() {
+        super('暂不能导入群聊。请从酒馆导出单角色聊天的 JSONL 存档。');
+        this.name = 'UnsupportedGroupChatError';
+    }
+}
+
 // Export story data without device connection settings or plugin-owned storage.
 function portableStory(source: ArchivedChat, card: NormalizedCharacterCard,plugins=false) {
     const seen = new WeakMap<object, any>();
@@ -74,8 +81,11 @@ function readTavern(source: string, hash: string): TavernStory {
         let row: Bag;
         try { row = object(JSON.parse(line)); }
         catch { throw new Error(`第 ${index + 1} 行不是有效的 JSON。请从酒馆重新导出聊天。`); }
-        if (row.is_group === true || row.group_id != null || row.original_avatar || object(row.chat_metadata).group_id != null) {
-            throw new Error('首版只支持单角色聊天，暂不能导入群聊。');
+        // Tavern Helper can attach an avatar to a single-character message.
+        // SillyTavern group replies also carry a group generation ID.
+        if (row.is_group === true || row.group_id != null || object(row.chat_metadata).group_id != null ||
+            !row.is_user && !row.is_system && row.original_avatar && object(row.extra).gen_id != null) {
+            throw new UnsupportedGroupChatError();
         }
         if (!foundHeader && !rows.length && !('mes' in row) && ('chat_metadata' in row || 'user_name' in row || 'character_name' in row)) {
             header = row; foundHeader = true; continue;

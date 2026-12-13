@@ -63,7 +63,8 @@ export function StorySaveDialog({ anchor, mode, onClose, onOpened, onExported, s
             if (result.kind === 'tavern') setCharacterId(cards.find(card => card.name.trim().toLowerCase() === result.characterName.trim().toLowerCase())?.id ?? '');
             setData(result);
         } catch (failure) {
-            report(controller.signal.aborted ? '取消' : '失败', { stage: '读取并解析存档', code: diagnosticErrorKind(failure) });
+            report(controller.signal.aborted ? '取消' : '失败', { stage: '读取并解析存档',
+                code: failure instanceof Error && failure.name === 'UnsupportedGroupChatError' ? 'UNSUPPORTED_GROUP_CHAT' : diagnosticErrorKind(failure) });
             if (!controller.signal.aborted) setError(errorText(failure));
         }
         finally { if (parse.current === controller && !controller.signal.aborted) setBusy(''); }

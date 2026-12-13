@@ -11,12 +11,34 @@ const {outputFiles} = await build({entryPoints:['src/core/sync/transport.ts'],bu
         builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const isNativeRuntime=()=>true,platformFetch=fetch,detectRuntimeFlavor=()=>"native";'}));
     },
 }]});
-const {requestPeer}=await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`);
+const {requestPeer,publishLanPacket,readLanPacket}=await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`);
 async function listen(context,server){
     server.listen(0,'127.0.0.1');await once(server,'listening');
     context.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
     return `http://127.0.0.1:${server.address().port}`;
 }
+
+test('native sync can publish and restore a mailbox packet larger than one WebView message', async context => {
+    const chunkSize = 256 * 1024;
+    const packet = { iv: 'fixture', ciphertext: 'A'.repeat(chunkSize * 3 + 9) };
+    const staged = [];
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    context.after(() => original ? Object.defineProperty(globalThis, 'window', original) : delete globalThis.window);
+    globalThis.window = { __TAURI_INTERNALS__: { async invoke(command, { action, payload }) {
+        assert.equal(command, 'tipsy_lan_control');
+        if (action === 'publish-part') { staged.push(payload); return null; }
+        assert.equal(action, 'read-incoming');
+        assert.equal(payload.id, 'stored');
+        const chunk = packet.ciphertext.slice(payload.offset, payload.offset + chunkSize);
+        return { iv: packet.iv, total: packet.ciphertext.length, next: payload.offset + chunk.length, chunk };
+    } } };
+    await publishLanPacket(packet);
+    assert.deepEqual(staged.map(({offset, chunk, done}) => [offset, chunk.length, done]), [
+        [0, chunkSize, false], [chunkSize, chunkSize, false], [chunkSize * 2, chunkSize, false], [chunkSize * 3, 9, true],
+    ]);
+    assert.equal(staged.map(part => part.chunk).join(''), packet.ciphertext);
+    assert.deepEqual(await readLanPacket('stored'), packet);
+});
 test('slow exchange outlives the handshake deadline on the client and gateway; broken bodies return a gateway error',async context=>{
     let interrupt=false;
     const address=await listen(context,http.createServer((req,res)=>{

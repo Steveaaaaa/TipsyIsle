@@ -710,7 +710,8 @@ function diagnostic(name: string, error: unknown, scriptId = '', level: 'error' 
     if (logRuntime && level === 'error') {
         const script = scriptId && initialScripts.find(item => item.id === scriptId);
         if (script) reportComponent('script', script, 'failed', 'RUNTIME_ERROR', 'runtime');
-        else outer.postMessage({ kind: 'compat:runtime-error', token, area: name.startsWith('互动界面') ? 'author' : 'runtime' }, '*');
+        else outer.postMessage({ kind: 'compat:runtime-error', token, area: name.startsWith('互动界面') ? 'author' : 'runtime',
+            code: /\bInvalid array length\b/.test(message) ? 'INVALID_ARRAY_LENGTH' : undefined }, '*');
     }
     appendRuntimeDiagnostic(root, item.name, item.message, level, scriptId);
     console.error(`[兼容运行环境 / ${name}]`, error);
